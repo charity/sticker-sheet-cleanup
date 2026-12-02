@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sheet Cleanup build 023: unified, in-place sticker-sheet processing."""
+"""Sticker Sheet Cleanup command-line utility."""
 from __future__ import annotations
 import argparse, base64, hashlib, io, json, math, os, sys, tempfile
 from pathlib import Path
@@ -365,28 +365,34 @@ def valid_spacing(owners, gap=5):
     return not np.any(occupied & ((minimum != owners) | (maximum != owners)))
 
 def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
-            logo_inches=.5, logo_corner='bottom-left'):
+            logo_inches=.5, logo_corner='bottom-left', pieces=None):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
-    if gap < 5:
-        raise ValueError('gap must be at least 5 pixels')
+    if gap < 3:
+        raise ValueError('gap must be at least 3 pixels')
     if logo_size is not None and logo_size < 8:
         raise ValueError('logo_size must be positive')
     if not 0 < logo_inches <= 2:
         raise ValueError('logo_inches must be between 0 and 2')
     if logo_corner not in ('top-left', 'top-right', 'bottom-left', 'bottom-right'):
         raise ValueError('Invalid logo corner')
-    labels, areas = label_components(core)
+    if pieces is None:
+        labels, _ = label_components(core)
+        pieces = [(box, labels[box] == index, None)
+                  for index, box in enumerate(ndi.find_objects(labels), 1)]
     items = []
-    for i, slices in enumerate(ndi.find_objects(labels), 1):
+    for i, (slices, local, bridge) in enumerate(pieces, 1):
         yy, xx = slices
-        local = labels[slices] == i
-        padded = np.pad(local, border)
-        ring = (~padded) & (ndi.distance_transform_edt(~padded) <= border)
+        footprint = local if bridge is None else local | bridge
+        padded = np.pad(footprint, border)
+        envelope = ndi.binary_fill_holes(padded)
+        ring = (ndi.binary_dilation(envelope, STRUCTURE, iterations=border) & ~envelope
+                if border else np.zeros_like(padded))
         tile = np.zeros((*padded.shape, 4), np.uint8)
         tile[ring] = 255
         interior = tile[border:border + local.shape[0], border:border + local.shape[1]]
-        interior[local, :3] = rgba[slices][local, :3]
-        interior[local, 3] = 255
+        interior[local] = rgba[slices][local]
+        if bridge is not None:
+            interior[bridge] = 255
         items.append({'tile': tile, 'source_label': i,
                       'source_box': [xx.start, yy.start, xx.stop, yy.stop],
                       'source_mask': local, 'ring_mask': ring, 'ring_count': int(ring.sum())})
@@ -471,6 +477,20 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
     rendered = render(k, positions)
     repacked = rendered is None
     if repacked:
+        original_scale = k
+        for spread in (1.025, 1.05, 1.10, 1.20, 1.35):
+            k = math.ceil(original_scale * spread) + math.ceil((border + gap) / 2)
+            positions = [
+                (round(((x0 + x1) * spread - (x1 - x0)) / 2) + (7 * k - round(w * spread)) // 2 - border,
+                 round(((y0 + y1) * spread - (y1 - y0)) / 2) + (4 * k - round(h * spread)) // 2 - border)
+                for item in items for x0, y0, x1, y1 in (item['source_box'],)
+            ]
+            rendered = render(k, positions)
+            if rendered is not None:
+                break
+        if rendered is None:
+            k = original_scale
+    if rendered is None:
         k = max(k, math.ceil((max(it['tile'].shape[1] for it in items) + 2 * margin) / 7),
                 math.ceil((max(it['tile'].shape[0] for it in items) + 2 * margin + reserved(k)) / 4))
         for _ in range(200):
@@ -512,16 +532,16 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         if rendered is None:
             raise ReviewRequired('Could not create a separated 7:4 layout.')
     result, placements, logo_box = rendered
-    rgb_preserved, border_white = True, True
+    artwork_preserved, border_white = True, True
     for item, (x, y) in zip(items, positions):
         th, tw = item['tile'].shape[:2]
         target = result[y:y + th, x:x + tw]
         x0, y0, x1, y1 = item['source_box']
         mask = item['source_mask']
-        rgb_preserved &= bool(np.array_equal(target[border:border+y1-y0, border:border+x1-x0, :3][mask],
-                                              rgba[y0:y1, x0:x1, :3][mask]))
+        artwork_preserved &= bool(np.array_equal(target[border:border+y1-y0, border:border+x1-x0][mask],
+                                                  rgba[y0:y1, x0:x1][mask]))
         border_white &= bool(np.all(target[item['ring_mask']] == 255))
-    if not rgb_preserved or not border_white:
+    if not artwork_preserved or not border_white:
         raise RuntimeError('Final layout failed artwork/border validation.')
     return result, {'layout_repacked': repacked, 'placements': placements,
                     'size': [7 * k, 4 * k], 'canvas_ratio': '7:4',
@@ -530,7 +550,8 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                     'dpi': k, 'print_size_inches': [7, 4],
                     'logo_corner': logo_corner if logo_box else None,
                     'logo_square_inches': logo_side(k) / k if logo_box else None,
-                    'artwork_rgb_preserved': rgb_preserved, 'border_pure_white': border_white,
+                    'artwork_rgb_preserved': artwork_preserved,
+                    'retained_artwork_rgba_preserved': artwork_preserved, 'border_pure_white': border_white,
                     'white_border_pixels': sum(it['ring_count'] for it in items)}
 
 def parse_measure(value, total, default=None):
@@ -1234,35 +1255,58 @@ STAGES = ('background', 'strip', 'border', 'separate')
 
 def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None):
     log = verbose or (lambda message: None)
+    from silhouette import object_mask, strip_white_rim
+
+    rgba = np.array(image.convert('RGBA'))
+    mask = rgba[..., 3] > 0
     if step == 'background':
         log('Background: identifying transparency/checkerboard/solid background')
-        result, info = ensure_transparent(image)
-        return result, info
-    rgba = np.array(image.convert('RGBA'))
-    mask = rgba[..., 3] >= 96
+        if (rgba[..., 3] < 96).mean() > .035:
+            alpha_edge = edge_pixels(rgba[..., 3])
+            if (alpha_edge < 96).mean() > .58:
+                return Image.fromarray(rgba), {'stage': 'background', 'background': 'source_alpha'}
+        keep, kind = object_mask(rgba)
+        rgba[~keep] = 0
+        return Image.fromarray(rgba), {'stage': 'background', 'background': kind}
     if not mask.any():
         raise ValueError('No visible artwork remains. Check the background removal output.')
     if step == 'strip':
         log(f'Strip: removing old perimeter material (maximum {max_trim}px)')
-        labels, areas = label_components(mask)
+        labels, _ = label_components(mask)
         keep = np.zeros_like(mask)
-        count = 0
-        for i, sl in enumerate(ndi.find_objects(labels), 1):
-            if sl is None or areas[i] < max(80, mask.sum() * .003):
+        removed_rings = 0
+        for index, box in enumerate(ndi.find_objects(labels), 1):
+            piece = labels[box] == index
+            envelope = ndi.binary_fill_holes(piece)
+            thickness = ndi.distance_transform_edt(np.pad(piece, 1)).max()
+            if max_trim and thickness <= min(3, max_trim) and piece.sum() < envelope.sum() * .18:
+                removed_rings += 1
                 continue
-            local = labels[sl] == i
-            body = _normalize_component(local, rgba[sl][..., :3], max_trim, 2)
-            if body.sum() < max(40, local.sum() * .08):
-                body = ndi.binary_erosion(local, iterations=2)
-            keep[sl] |= body
-            count += 1
+            keep[box] |= strip_white_rim(rgba[box][..., :3], piece, max_trim)
+        if not keep.any():
+            raise ValueError('Stripping would remove all visible artwork')
         rgba[~keep] = 0
-        return Image.fromarray(rgba), {'stage':'strip','regions':count,'max_trim_px':max_trim}
+        return Image.fromarray(rgba), {'stage': 'strip', 'removed_detached_rings': removed_rings,
+                                       'max_trim_px': max_trim}
     if step == 'border':
         log(f'Border: adding {border}px pure-white die-cut outlines')
-        ring = (~mask) & (ndi.distance_transform_edt(~mask) <= border)
-        rgba[ring] = (255,255,255,255)
-        return Image.fromarray(rgba), {'stage':'border','border_px':border}
+        if border == 0:
+            return Image.fromarray(rgba), {'stage': 'border', 'border_px': 0}
+        labels, _ = label_components(mask)
+        owners = labels.copy()
+        height, width = mask.shape
+        for index, box in enumerate(ndi.find_objects(labels), 1):
+            y, x = box
+            local_y = slice(max(0, y.start - border), min(height, y.stop + border))
+            local_x = slice(max(0, x.start - border), min(width, x.stop + border))
+            region = np.s_[local_y, local_x]
+            envelope = ndi.binary_fill_holes(labels[region] == index)
+            ring = ndi.binary_dilation(envelope, STRUCTURE, iterations=border) & ~envelope
+            if (owners[region][ring] != 0).any():
+                raise ValueError('Adding a border would join stickers. Run full cleanup to make room.')
+            owners[region][ring] = index
+            rgba[region][ring] = 255
+        return Image.fromarray(rgba), {'stage': 'border', 'border_px': border}
     if step == 'separate':
         log(f'Separate: targeting {gap}px transparent gaps (minimum 3px)')
         labels, areas = label_components(mask)
@@ -1576,7 +1620,7 @@ def protected_cleanup(image, border=5, gap=5, max_trim=24, grid=None, log=None):
         raise ValueError(f'Output has {large} substantial components, expected {len(good)}; refusing to publish. Original unchanged.')
     return Image.fromarray(output),{'sticker_count':len(good),'separated_components':large,'protected_pixels':int(coremask.sum()),'interior_deleted_pixels':0,'background':bginfo,'border_px':border,'preferred_gap_px':gap,'status':'cleaned', **({'warning':'Possible artwork alteration: '+ '; '.join(satellite_warnings)+'. Inspect output.'} if satellite_warnings else {})},coremask
 
-def execute_pipeline(image, steps, border, gap, max_trim, grid, log):
+def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=None):
     current = image.convert('RGBA')
     report = {'stages':[]}
     for step in steps:
@@ -1587,15 +1631,24 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log):
             log(f'Strip: remove existing borders up to {max_trim}px inward')
             log(f'Border: rebuild pure-white {border}px die-cut borders')
             log(f'Separate: target {gap}px transparent clearance, minimum 3px')
-            current, details, _ = protected_cleanup(prepared, border=border, gap=gap, max_trim=max_trim, grid=grid, log=log)
-            from final_verify import verify_and_clearance, rebuild_border
-            current, final_details = verify_and_clearance(current,details['sticker_count'],gap=gap)
-            current, rim_details = rebuild_border(current,details['sticker_count'],border=border,gap=gap)
-            final_details.update(rim_details)
-            if rim_details['replaced_nonwhite_edge_pixels']:
-                details['warning'] = (details.get('warning') or '') + ' White rim rebuilt inward; exterior artwork may be trimmed. Inspect output.'
-            details.update(final_details)
-            if details.get('warning'): log(details['warning'])
+            from silhouette import prepare_tiles
+            rgba = np.asarray(prepared)
+            core, details, pieces = prepare_tiles(rgba, grid=grid, anchors=anchors, max_trim=max_trim)
+            try:
+                rendered, layout = arrange(rgba, core, border=border, gap=gap, pieces=pieces)
+            except ReviewRequired:
+                if gap == 3:
+                    raise
+                log('Preferred clearance could not fit. Retrying with 3px transparent gutters')
+                rendered, layout = arrange(rgba, core, border=border, gap=3, pieces=pieces)
+            current = Image.fromarray(rendered)
+            details.update(layout)
+            details['separated_components'] = ndi.label(rendered[..., 3] > 0, STRUCTURE)[1]
+            if details['sticker_count'] != details['separated_components']:
+                raise RuntimeError('Final layout changed the sticker count')
+            if details['warnings']:
+                details['warning'] = ' '.join(details['warnings'])
+                log(details['warning'])
             report['stages'].append({'stage':'normalize','details':details})
             log(f"Verification: {details['sticker_count']} stickers, {details['separated_components']} separated components")
         else:
@@ -1612,7 +1665,9 @@ def revert_one(path, plan=False, verbose=False):
     directory = path.parent / '.originals'
     base = path.stem + '-orig'
     candidates = []
-    for item in directory.glob(base + '*.png') if directory.is_dir() else ():
+    for item in directory.iterdir() if directory.is_dir() else ():
+        if item.suffix.lower() != '.png' or not item.stem.startswith(base):
+            continue
         tail = item.stem[len(base):]
         if tail == '':
             generation = 1
@@ -1666,11 +1721,12 @@ def cli(argv=None):
     p.add_argument('--gap',type=int,default=5,help='Preferred gap in pixels (default 5, minimum 3)')
     p.add_argument('--max-trim',type=int,default=24,help='Maximum old border removal in pixels (default 24)')
     p.add_argument('--grid',help='Known layout CxR for touching stickers (e.g. 4x2)')
+    p.add_argument('--anchors', help='Sticker centers as JSON [[x,y],...] with coordinates from 0 to 1. For touching or uneven layouts.')
     p.add_argument('--copy',action='store_true',help='Write -clean.png instead of replacing the input')
     p.add_argument('--debug',action='store_true',help='Write a JSON report alongside output')
     args=p.parse_args(argv)
     if args.revert:
-        if args.copy or args.debug or args.grid or args.step != 'all' or any((args.background_only,args.strip_only,args.border_only,args.separate_only)):
+        if args.copy or args.debug or args.grid or args.anchors or args.step != 'all' or any((args.background_only,args.strip_only,args.border_only,args.separate_only)):
             p.error('--revert cannot be combined with processing-stage, --grid, --copy, or --debug options')
         if not args.images:
             p.error('--revert requires a PNG filename or directory')
@@ -1684,7 +1740,7 @@ def cli(argv=None):
                 for candidate in originals.glob('*-orig*.png'):
                     name = candidate.stem
                     import re
-                    match = re.fullmatch(r'(.+)-orig(?:\.[2-9][0-9]*)?', name)
+                    match = re.fullmatch(r'(.+)-orig(?:\.(?:[2-9]|[1-9][0-9]+))?', name)
                     if match:
                         stems.add(match.group(1))
                 targets.extend(item / (stem + '.png') for stem in sorted(stems))
@@ -1711,6 +1767,22 @@ def cli(argv=None):
             grid=tuple(int(n) for n in args.grid.lower().split('x'))
             if len(grid)!=2 or min(grid)<1 or grid[0]*grid[1]>64:raise ValueError()
         except ValueError:p.error('--grid must be CxR with 1..64 cells')
+    anchors = None
+    if args.anchors:
+        if grid or step != 'all':
+            p.error('--anchors requires full cleanup and cannot be combined with --grid')
+        try:
+            anchors = json.loads(args.anchors)
+            if not isinstance(anchors, list) or not 1 <= len(anchors) <= 64:
+                raise ValueError()
+            if any(not isinstance(point, list) or len(point) != 2 or
+                   any(type(value) not in (int, float) or not 0 <= value <= 1 for value in point)
+                   for point in anchors):
+                raise ValueError()
+            if len({tuple(point) for point in anchors}) != len(anchors):
+                raise ValueError()
+        except (ValueError, TypeError):
+            p.error('--anchors must contain distinct [x,y] coordinates in the range 0..1')
     if not args.images:p.error('Provide at least one PNG image or a directory. Example: python3 sheet_cleanup.py sheet.png')
     paths=[]
     for item in args.images:
@@ -1727,6 +1799,8 @@ def cli(argv=None):
             print(f'{path}:')
             for i,s in enumerate(stage_names,1):print(f'  {i}. {s}')
             print(f'  border={args.border}px, preferred_gap={args.gap}px (minimum 3px), max_trim={args.max_trim}px, grid={args.grid or "auto"}')
+            if anchors:
+                print(f'  guided centers: {len(anchors)}')
             print(f'  output: {output}')
             print(f'  original: {"unchanged (--copy)" if args.copy else "move to .originals/<name>-orig[.N].png"}')
             print('  PLAN ONLY: no files changed')
@@ -1734,11 +1808,17 @@ def cli(argv=None):
         try:
             if not path.is_file():raise FileNotFoundError(f'Input file does not exist: {path}')
             if path.suffix.lower()!='.png':raise ValueError('Only PNG input is supported')
-            with Image.open(path) as src:src.load(); original=src.copy()
+            with path.open('rb') as stream, Image.open(stream) as src:
+                input_stat = os.fstat(stream.fileno())
+                src.load()
+                original = src.copy()
             def log(msg):
                 if args.verbose:print(f'[{path.name}] {msg}',flush=True)
-            result,report=execute_pipeline(original,[step],args.border,args.gap,args.max_trim,grid,log)
-            if result.size!=original.size:raise RuntimeError('Processing unexpectedly changed canvas dimensions')
+            result,report=execute_pipeline(original,[step],args.border,args.gap,args.max_trim,grid,log,anchors=anchors)
+            if step == 'all' and result.width * 4 != result.height * 7:
+                raise RuntimeError('Full cleanup must produce a 7:4 canvas')
+            if step != 'all' and result.size != original.size:
+                raise RuntimeError('Individual cleanup stage changed canvas dimensions')
             fd,tmp=tempfile.mkstemp(prefix='.sheet-cleanup-',suffix='.png',dir=path.parent)
             os.close(fd)
             try:
@@ -1747,17 +1827,29 @@ def cli(argv=None):
                     check.load()
                     if not np.array_equal(np.asarray(check),np.asarray(result)):raise RuntimeError('Staged PNG failed pixel verification')
                 if args.copy:
-                    if output.exists():raise FileExistsError(f'Copy output exists: {output}; remove or rename it before retrying')
-                    os.replace(tmp,output)
+                    try:
+                        os.link(tmp, output)
+                    except FileExistsError:
+                        raise FileExistsError(f'Copy output exists: {output}; remove or rename it before retrying') from None
                 else:
+                    current_stat = path.stat()
+                    if (not os.path.samestat(input_stat, current_stat) or
+                            (input_stat.st_size, input_stat.st_mtime_ns) !=
+                            (current_stat.st_size, current_stat.st_mtime_ns)):
+                        raise OSError('Input changed during processing. Retry with the current image.')
                     backup.parent.mkdir(exist_ok=True)
                     n=2
-                    while backup.exists():
-                        backup=backup.parent/f'{path.stem}-orig.{n}.png';n+=1
-                    os.replace(path,backup)
-                    try:os.replace(tmp,path)
+                    while True:
+                        try:
+                            os.link(path, backup)
+                            break
+                        except FileExistsError:
+                            backup = backup.parent / f'{path.stem}-orig.{n}.png'
+                            n += 1
+                    try:
+                        os.replace(tmp, path)
                     except Exception:
-                        os.replace(backup,path)
+                        backup.unlink()
                         raise
                 if args.debug:
                     report.update(input=str(path),output=str(output),backup=str(backup) if not args.copy else None)

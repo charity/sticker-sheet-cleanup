@@ -1,0 +1,574 @@
+"""Find sticker silhouettes while preserving per-pixel artwork."""
+import numpy as np
+from scipy import ndimage as ndi
+from skimage.segmentation import watershed
+
+EIGHT = np.ones((3, 3), dtype=bool)
+
+
+def components(mask, minimum):
+    labels, _ = ndi.label(mask, EIGHT)
+    sizes = np.bincount(labels.ravel())
+    ids = np.flatnonzero(sizes[1:] >= minimum) + 1
+    return labels, ids
+
+
+def checker_axis(lines, threshold):
+    """Fit the grid boundaries along one axis from alternating edge runs."""
+    candidates = []
+    for line in lines:
+        binary = line > threshold
+        changes = np.flatnonzero(binary[1:] != binary[:-1]) + 1
+        if len(changes) < 3:
+            continue
+        runs = np.diff(changes)
+        pitch = np.median(runs)
+        reliable = np.abs(runs - pitch) <= max(1, pitch * .16)
+        if np.mean(reliable) < .70 and len(line) > 150:
+            # A noisy swatch may generate brief extra transitions. Keep
+            # the true one-pixel checker when it is already alternating.
+            if np.mean(runs <= 2) < .90:
+                binary = ndi.median_filter(binary.astype(np.uint8), size=3) > 0
+                changes = np.flatnonzero(binary[1:] != binary[:-1]) + 1
+                if len(changes) < 4:
+                    continue
+                runs = np.diff(changes)
+                pitch = np.median(runs)
+                reliable = np.abs(runs - pitch) <= max(1, pitch * .16)
+            if np.mean(reliable) < .68:
+                continue
+        if pitch <= 2:
+            pitches = np.array([pitch])
+        else:
+            # Resized grids have fractional strides. Fit the repeating phase
+            # across the whole side while tolerating occluded transitions.
+            radius = max(.45, pitch * .09)
+            pitches = np.linspace(pitch - radius, pitch + radius, 201)
+        harmonics = np.exp(2j * np.pi * changes / pitches[:, None]).mean(axis=1)
+        best = int(np.argmax(np.abs(harmonics)))
+        pitch = pitches[best]
+        phase = (np.angle(harmonics[best]) / (2 * np.pi) * pitch) % pitch
+        pattern = (np.floor((np.arange(len(line)) + .5 - phase) / pitch).astype(int) % 2).astype(bool)
+        score = max(np.mean(binary == pattern), np.mean(binary != pattern))
+        if score > .82:
+            candidates.append((score, pitch, pattern))
+    return max(candidates, key=lambda row: row[0], default=None)
+
+
+def periodic_matte(gray, spread, low, high, px, py):
+    """Use neighboring cells to recognize low-contrast baked checker paint."""
+    contrast = high - low
+    tolerance = max(3, contrast * .31)
+    low_cells = (abs(gray - low) <= tolerance) & (spread < 13)
+    high_cells = (abs(gray - high) <= tolerance) & (spread < 13)
+    filtered = ndi.gaussian_filter(gray, .7)
+    votes = np.zeros(gray.shape, np.uint8)
+    for dy, dx in ((py, 0), (-py, 0), (0, px), (0, -px)):
+        neighbor = ndi.shift(filtered, (dy, dx), order=1, mode='nearest', prefilter=False)
+        votes += ((low_cells & (neighbor > (low + high) / 2 + contrast * .1)) |
+                  (high_cells & (neighbor < (low + high) / 2 - contrast * .1)))
+    seed = votes >= 2
+    nearby = ndi.binary_dilation(seed, EIGHT, iterations=max(2, min(9, round(min(px, py) / 3))))
+    neutral = (spread < 13) & (gray >= low - tolerance - 2) & (gray <= high + tolerance + 2)
+    return seed | (nearby & neutral)
+
+
+def checker_model(gray, spread, edge_gray):
+    histogram = np.bincount(np.rint(edge_gray).astype(int), minlength=256)
+    histogram = ndi.gaussian_filter1d(histogram.astype(float), 1)
+    first = int(histogram.argmax())
+    distance = np.abs(np.arange(256) - first)
+    second = int(np.where(distance >= 5, histogram, 0).argmax())
+    if histogram[second] < histogram[first] * .12:
+        return None
+    low, high = sorted((first, second))
+    threshold = (low + high) / 2
+    horizontal = checker_axis((gray[0], gray[-1], gray[2], gray[-3]), threshold)
+    vertical = checker_axis((gray[:, 0], gray[:, -1], gray[:, 2], gray[:, -3]), threshold)
+    if horizontal is None or vertical is None:
+        return None
+    _, px, x = horizontal
+    _, py, y = vertical
+    if not .8 <= px / py <= 1.25:
+        return None
+    parity = y[:, None] ^ x
+    measured = gray > threshold
+    sides = np.r_[measured[0] == parity[0], measured[-1] == parity[-1],
+                  measured[:, 0] == parity[:, 0], measured[:, -1] == parity[:, -1]]
+    score = float(sides.mean())
+    tolerance = min(14, max(4, (high - low) * .27))
+    swatch = np.minimum(abs(gray - low), abs(gray - high)) <= tolerance
+    if high - low < 23 and min(px, py) >= 4:
+        return periodic_matte(gray, spread, low, high, px, py)
+    if .16 < score < .84:
+        return None
+    if score < .5:
+        parity = ~parity
+    expected = np.where(parity, high, low)
+    matches = (spread <= 12) & (np.abs(gray - expected) <= tolerance)
+    # Tiny phase rounding differences and antialiased transitions can occur
+    # at square edges. Only there is either swatch accepted.
+    transitions = (parity != np.roll(parity, 1, axis=0)) | (parity != np.roll(parity, 1, axis=1))
+    near_transition = ndi.binary_dilation(transitions, EIGHT)
+    return matches | (near_transition & swatch & (spread <= 12))
+
+
+def opaque_foreground(rgb, allow_grid=True):
+    """Build a background mask from colors supported by the canvas perimeter."""
+    h, w = rgb.shape[:2]
+    edge = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]]).astype(np.int16)
+    pixel = rgb.astype(np.int16)
+    quantized = edge // 8
+    swatches, counts = np.unique(quantized, axis=0, return_counts=True)
+    order = np.argsort(counts)[::-1]
+    dominant = swatches[order[0]]
+    color = np.median(edge[np.all(quantized == dominant, axis=1)], axis=0)
+    edge_delta = np.max(np.abs(edge - color), axis=1)
+    spread = np.ptp(pixel, axis=2)
+    gray = pixel.mean(axis=2)
+    edge_neutral = np.ptp(edge, axis=1) <= 12
+    edge_gray = edge.mean(axis=1)
+    low = np.percentile(edge_gray, 8)
+    model = checker_model(gray, spread, edge_gray) if allow_grid and min(h, w) >= 5 and edge_neutral.mean() > .75 else None
+    if model is not None and model.mean() > .10:
+        return ~model, 'checkerboard_grid'
+    if float((edge_delta <= 24).mean()) >= .82:
+        # Preserve edge-connected pale colors outside the measured background range.
+        delta = np.max(np.abs(pixel - color), axis=2)
+        tolerance = int(np.clip(np.percentile(edge_delta, 80) + 9, 11, 30))
+        likely_background = delta <= tolerance
+        if np.ptp(color) <= 10 and color.min() > 220:
+            likely_background &= spread <= 12
+        kind = 'solid'
+    elif edge_neutral.mean() > .76 and low >= 92:
+        # Across checker sizes the border identifies the range of neutral squares.
+        # Recover enclosed white and ivory after the foreground outline is closed.
+        likely_background = (spread <= 12) & (gray > max(87, low - 20))
+        kind = 'checkerboard'
+    else:
+        raise ValueError('The canvas edge does not identify a consistent background')
+    mask = ~likely_background
+    return mask, kind
+
+
+def strip_white_rim(rgb, mask, width):
+    """Strip a thin neutral white band contiguous with the exterior."""
+    if width == 0:
+        return mask
+    white = (rgb.min(axis=2) >= 240) & (np.ptp(rgb, axis=2) <= 9)
+    boundary = mask & ~ndi.binary_erosion(mask, EIGHT)
+    maximum = mask & ~ndi.binary_erosion(mask, EIGHT, iterations=width)
+    # Remove a region only when the light band actually runs along most of
+    # the perimeter. An isolated white illustration that reaches the edge stays.
+    if np.count_nonzero(white & boundary) < .48 * np.count_nonzero(boundary):
+        return mask
+    rim = ndi.binary_propagation(boundary & white, structure=EIGHT, mask=maximum & white)
+    core = mask & ~rim
+    if core.sum() < .83 * mask.sum() or ndi.label(core, EIGHT)[1] != 1:
+        return mask
+    return core
+
+
+def object_mask(rgba, allow_grid=True):
+    alpha = rgba[..., 3]
+    rgb = rgba[..., :3]
+    low_alpha = alpha < 96
+    alpha_mask = alpha >= 96
+    edge = np.r_[low_alpha[0], low_alpha[-1], low_alpha[:, 0], low_alpha[:, -1]]
+    if low_alpha.mean() > .035 and edge.mean() > .58:
+        return alpha_mask, 'source_alpha'
+    mask, kind = opaque_foreground(rgb, allow_grid=allow_grid)
+    # Close tiny defects in the inferred boundary. Artwork colors are copied
+    # from the original after the background and any touching stickers are resolved.
+    if kind == 'checkerboard_grid':
+        mask = ndi.binary_opening(mask, EIGHT)
+    mask = ndi.binary_closing(mask, EIGHT, iterations=3, border_value=1)
+    mask = ndi.binary_fill_holes(mask) & (alpha > 0)
+    edges = (mask[0], mask[-1], mask[:, 0], mask[:, -1])
+    edge_fraction = max(side.mean() for side in edges)
+    if kind == 'checkerboard_grid' and (edge_fraction > .48 or mask.mean() > .80):
+        return object_mask(rgba, allow_grid=False)
+    if edge_fraction > .70:
+        raise ValueError('Foreground fills a canvas edge; could not identify a sticker sheet')
+    if not .04 < mask.mean() < .93:
+        raise ValueError('Could not isolate the sheet background')
+    return mask, kind
+
+
+def grid_markers(distance, grid):
+    cols, rows = grid
+    height, width = distance.shape
+    markers = np.zeros(distance.shape, dtype=np.int32)
+    for row in range(rows):
+        y0, y1 = (round(index * height / rows) for index in (row, row + 1))
+        for col in range(cols):
+            x0, x1 = (round(index * width / cols) for index in (col, col + 1))
+            dy, dx = (y1 - y0) // 9, (x1 - x0) // 9
+            y, x = y0 + dy, x0 + dx
+            cell = distance[y:y1 - dy, x:x1 - dx]
+            if not cell.size or cell.max() < 5:
+                raise ValueError(f'Could not find sticker in grid cell {col + 1},{row + 1}')
+            iy, ix = np.unravel_index(cell.argmax(), cell.shape)
+            markers[y + iy, x + ix] = row * cols + col + 1
+    return markers
+
+
+def cut_with_markers(mask, distance, markers):
+    count = int(markers.max())
+    owner = watershed(-distance, markers, mask=mask, connectivity=EIGHT)
+    # The seam stays one pixel wide. Further clearance is established by moving
+    # whole stickers when rendering, so there is no need to shave the whole seam.
+    seam = np.zeros(mask.shape, bool)
+    for a, b in [(np.s_[1:, :], np.s_[:-1, :]), (np.s_[:, 1:], np.s_[:, :-1]),
+                 (np.s_[1:, 1:], np.s_[:-1, :-1]), (np.s_[1:, :-1], np.s_[:-1, 1:])]:
+        seam[a] |= (owner[a] != owner[b]) & (owner[a] > 0) & (owner[b] > 0)
+    deep = int(np.count_nonzero(seam & (distance > 4)))
+    owner[seam] = 0
+    pieces = np.zeros(mask.shape, bool)
+    for i, region in enumerate(ndi.find_objects(owner), 1):
+        if region is None:
+            raise ValueError('Segmentation could not retain every sticker')
+        labels, _ = ndi.label(owner[region] == i, EIGHT)
+        sizes = np.bincount(labels.ravel())
+        largest = sizes[1:].argmax() + 1
+        kept = labels == largest
+        if kept.sum() < 40 or kept.sum() < .965 * (owner[region] == i).sum():
+            raise ValueError('Segmentation would discard detached artwork')
+        pieces[region] |= kept
+    if ndi.label(pieces, EIGHT)[1] != count:
+        raise ValueError('Segmentation did not produce independent silhouettes')
+    return pieces, deep
+
+
+def artwork_seeds(rgba, foreground, minimum):
+    """Identify already separated artwork behind old white rims."""
+    rgb = rgba[..., :3]
+    lightest = rgb.max(axis=2)
+    darkest = rgb.min(axis=2)
+    chroma = lightest - darkest
+    candidates = (
+        (~((darkest > 223) & (chroma < 11)), 0),
+        ((chroma > 22) | (lightest < 125), 0),
+        ((chroma > 22) | (lightest < 125), 3),
+        ((chroma > 28) | ((lightest < 145) & (lightest > 25)), 3),
+        (~((darkest > 223) & (chroma < 11)), 7),
+        ((chroma > 22) | (lightest < 125), 7),
+        ((chroma > 28) | ((lightest < 145) & (lightest > 25)), 0),
+    )
+    results = []
+    for supported, close in candidates:
+        body = foreground & supported
+        if close:
+            body = ndi.binary_closing(body, EIGHT, iterations=close)
+        body = ndi.binary_fill_holes(body) & foreground
+        labels, ids = components(body, minimum)
+        if not 2 <= len(ids) <= 32:
+            continue
+        sizes = np.bincount(labels.ravel())
+        total = sizes[ids].sum()
+        if total < foreground.sum() * .52:
+            continue
+        maximum_ratio = sizes[ids].max() / np.median(sizes[ids])
+        if maximum_ratio > 2.35:
+            continue
+        markers = np.zeros(len(sizes), np.int32)
+        markers[ids] = np.arange(1, len(ids) + 1)
+        results.append((markers[labels], total))
+    return results
+
+
+def find_silhouettes(rgba, grid=None, max_trim=24):
+    mask, background = object_mask(rgba)
+    floor = max(36, round(mask.size * .006))
+    labels, ids = components(mask, floor)
+    sizes = np.bincount(labels.ravel())
+    if not ids.size:
+        raise ValueError('No sticker artwork found')
+    # Below roughly a fifth of the typical body size, fragments should not be
+    # counted independently when grouped with substantially larger bodies.
+    typical = np.median(np.sort(sizes[ids])[-5:])
+    main_ids = ids[sizes[ids] >= max(floor, typical * .23)]
+    median = np.median(sizes[main_ids])
+    primary = np.isin(labels, main_ids)
+    distance = ndi.distance_transform_edt(primary).astype(np.float32)
+    baseline_count = len(main_ids)
+    expected = grid[0] * grid[1] if grid else None
+    warnings = []
+    split_done = False
+    minimum = max(36, round(mask.size * .019))
+    irregular = sizes[main_ids].max() > median * 1.45 or sizes[main_ids].min() < median * .43
+    if baseline_count < 4 or irregular or len(ids) > baseline_count or expected:
+        options = artwork_seeds(rgba, mask, minimum)
+        n_votes = [int(seeds.max()) for seeds, _ in options]
+        options.sort(key=lambda item: (n_votes.count(int(item[0].max())), item[1]), reverse=True)
+        for seeds, coverage in options:
+            n = int(seeds.max())
+            if expected is not None and n != expected:
+                continue
+            if expected is None and n == baseline_count:
+                continue
+            if expected is None and n < baseline_count and n_votes.count(n) < 2:
+                continue
+            # Let genuinely transparent input retain the original RGB and alpha.
+            # On opaque sheets, seeds also exclude baked gray tiles and old rims.
+            if background != 'source_alpha':
+                colored = seeds > 0
+                if coverage > primary.sum() * .64:
+                    primary = colored
+                    split_done = True
+                    break
+            elif n > baseline_count:
+                if len(np.unique(labels[primary & (seeds > 0)])) < baseline_count:
+                    continue
+                try:
+                    cut, deep = cut_with_markers(primary, distance, np.where(primary, seeds, 0))
+                except ValueError:
+                    continue
+                primary = cut
+                if deep:
+                    warnings.append(f'POSSIBLE ARTWORK DAMAGE: separation cut through {deep} interior pixels')
+                split_done = True
+                break
+
+    if not split_done and (expected is None or baseline_count != expected):
+        best = None
+        min_body = max(30, round(mask.size * .012))
+        for depth in (5, 9, 14, 21, 29, 38, 46):
+            seeds, seed_ids = components(distance > depth, min_body)
+            n = len(seed_ids)
+            if n <= baseline_count or (expected is not None and n != expected):
+                continue
+            if len(np.unique(labels[np.isin(seeds, seed_ids)])) < baseline_count:
+                continue
+            points = np.zeros(mask.shape, np.int32)
+            for marker, seed in enumerate(seed_ids, 1):
+                points[seeds == seed] = marker
+            try:
+                candidate, deep = cut_with_markers(primary, distance, points)
+            except ValueError:
+                continue
+            # Without layout evidence, a deep cut needs substantial bodies
+            # on both sides and a neck thin relative to the canvas.
+            allowance = max(24, round(mask.size * .00025))
+            if deep <= allowance or expected == n:
+                best = candidate, deep
+                break
+        if best is None and expected is not None and baseline_count != expected:
+            if baseline_count > expected:
+                raise ValueError(f'Found {baseline_count} silhouettes but grid specifies {expected}')
+            best = cut_with_markers(primary, distance, grid_markers(distance, grid))
+        if best is not None:
+            primary, deep = best
+            if deep:
+                warnings.append(f'POSSIBLE ARTWORK DAMAGE: separation cut through {deep} interior pixels')
+    labels, count = ndi.label(primary, EIGHT)
+    if count == 1:
+        rows, cols = np.where(primary)
+        if np.ptp(cols) > mask.shape[1] * .70 and np.ptp(rows) > mask.shape[0] * .70:
+            raise ValueError('A single silhouette spans the sheet. Provide --grid for touching stickers.')
+    core = np.zeros(mask.shape, bool)
+    for i, box in enumerate(ndi.find_objects(labels), 1):
+        piece = labels[box] == i
+        if background != 'source_alpha':
+            piece = ndi.binary_fill_holes(piece)
+        trimmed = strip_white_rim(rgba[box][..., :3], piece, min(max_trim, 10))
+        core[box] |= trimmed & (rgba[box][..., 3] > 0)
+    return core, {'background': background, 'sticker_count': count,
+                  'warnings': warnings, 'segmentation': 'silhouette_components'}, mask
+
+
+def anchor_owners(mask, anchors, supports=()):
+    """Associate foreground with operator-marked sticker centers."""
+    height, width = mask.shape
+    distance = ndi.distance_transform_edt(mask).astype(np.float32)
+    markers = np.zeros(mask.shape, np.int32)
+    source_labels, _ = ndi.label(mask, EIGHT)
+    component_sizes = np.bincount(source_labels.ravel())
+    # Seek an interior pixel close to each mark, including when the mark lands
+    # on a hole or an already missing section of artwork.
+    radius = max(8, round(min(height, width) * .09))
+    for index, (fx, fy) in enumerate(anchors, 1):
+        y, x = round(fy * (height - 1)), round(fx * (width - 1))
+        top, left = max(0, y - radius), max(0, x - radius)
+        region = np.s_[top:min(height, y + radius + 1), left:min(width, x + radius + 1)]
+        yy, xx = np.ogrid[region[0].start:region[0].stop, region[1].start:region[1].stop]
+        cost = (yy - y) ** 2 + (xx - x) ** 2
+        local = distance[region]
+        support = np.minimum(18, np.sqrt(component_sizes[source_labels[region]]) / 8)
+        score = np.where((local > 0) & (markers[region] == 0),
+                         np.minimum(local, radius / 2) + support - .008 * cost, -np.inf)
+        row, col = np.unravel_index(score.argmax(), score.shape)
+        if not np.isfinite(score[row, col]):
+            raise ValueError(f'No foreground near anchor {index}')
+        markers[top + row, left + col] = index
+    best = None
+    for support, _ in supports:
+        assignment = np.zeros(int(support.max()) + 1, dtype=np.int32)
+        ys, xs = np.where(markers > 0)
+        _, nearest = ndi.distance_transform_edt(support == 0, return_indices=True)
+        selected = support[tuple(nearest[:, ys, xs])]
+        if len(np.unique(selected)) != len(anchors) or not selected.all():
+            continue
+        assignment[selected] = markers[ys, xs]
+        chosen = assignment[support]
+        fraction = np.count_nonzero(chosen) / mask.sum()
+        if fraction >= .76 and (best is None or fraction > best[0]):
+            best = fraction, chosen
+    if best is not None:
+        # The broad color-supported cores set the watershed basins, so a
+        # strong dark outline or white rim no longer attracts a long seam.
+        markers = best[1]
+    labels = watershed(-distance, markers, mask=mask, connectivity=EIGHT)
+    seam = np.zeros_like(mask)
+    for first, second in ((np.s_[1:, :], np.s_[:-1, :]), (np.s_[:, 1:], np.s_[:, :-1])):
+        seam[first] |= (labels[first] > 0) & (labels[second] > 0) & (labels[first] != labels[second])
+    return labels, int(np.count_nonzero(seam & (distance > 4)))
+
+
+def attach_fragments(mask, owners, background):
+    """Allocate detached source fragments to the nearest retained silhouette."""
+    distances, indices = ndi.distance_transform_edt(owners == 0, return_indices=True)
+    labels, _ = ndi.label(mask, EIGHT)
+    bonded = set(np.unique(labels[owners > 0]))
+    limit = round(min(mask.shape) * (.15 if background == 'source_alpha' else .06))
+    for index, region in enumerate(ndi.find_objects(labels), 1):
+        if index in bonded:
+            continue
+        fragment = labels[region] == index
+        if fragment.sum() < 12:
+            continue
+        ys, xs = np.where(fragment)
+        ys += region[0].start
+        xs += region[1].start
+        closest = int(distances[ys, xs].argmin())
+        y, x = ys[closest], xs[closest]
+        if distances[y, x] <= limit:
+            owner = owners[tuple(indices[:, y, x])]
+            owners[region][fragment] = owner
+    return owners
+
+
+def connected_tiles(owners):
+    """Join detached artwork with short white connectors in each sticker tile."""
+    from PIL import Image, ImageDraw
+
+    tiles = []
+    bridged = pixels = 0
+    for index, region in enumerate(ndi.find_objects(owners), 1):
+        if region is None:
+            raise ValueError(f'No artwork assigned to sticker {index}')
+        artwork = owners[region] == index
+        local, count = ndi.label(artwork, EIGHT)
+        bridge = np.zeros_like(artwork)
+        if count > 1:
+            areas = np.bincount(local.ravel())
+            linked = local == areas[1:].argmax() + 1
+            available = artwork & ~linked
+            while available.any():
+                distances, indices = ndi.distance_transform_edt(~linked, return_indices=True)
+                ys, xs = np.where(available)
+                closest = int(distances[ys, xs].argmin())
+                y, x = ys[closest], xs[closest]
+                target_y, target_x = indices[:, y, x]
+                canvas = Image.fromarray(bridge)
+                ImageDraw.Draw(canvas).line(
+                    [(int(x), int(y)), (int(target_x), int(target_y))], fill=1, width=3
+                )
+                remaining = local == local[y, x]
+                bridge = np.asarray(canvas).copy()
+                linked |= bridge | remaining
+                available &= ~remaining
+                bridged += 1
+            bridge &= ~artwork
+            pixels += int(bridge.sum())
+        tiles.append((region, artwork, bridge))
+    return tiles, bridged, pixels
+
+
+def trim_dark_join(rgba, mask, owners):
+    """Trim a near-black patch only when it spans more than one guided sticker."""
+    dark = (rgba[..., :3].max(axis=2) < 22) & mask
+    pieces, _ = ndi.label(dark, EIGHT)
+    removed = 0
+    for index, box in enumerate(ndi.find_objects(pieces), 1):
+        part = pieces[box] == index
+        area = int(part.sum())
+        if area < max(100, mask.size // 1050):
+            continue
+        present = np.bincount(owners[box][part])
+        if np.count_nonzero(present[1:] > max(80, area * .035)) >= 2:
+            owners[box][part] = 0
+            removed += area
+    return removed
+
+
+def fill_checker_gaps(rgba, owners):
+    """Recover original pale pixels in short breaks along guided contours."""
+    colors = rgba[..., :3]
+    pale = (colors.min(axis=2) >= 187) & (np.ptp(colors, axis=2) <= 51)
+    radius = min(17, max(3, round(min(owners.shape) * .018)))
+    height, width = owners.shape
+    for index, box in enumerate(ndi.find_objects(owners), 1):
+        y, x = box
+        region = np.s_[max(0, y.start - radius):min(height, y.stop + radius),
+                       max(0, x.start - radius):min(width, x.stop + radius)]
+        part = owners[region] == index
+        padded = np.pad(part, radius)
+        closed = ndi.binary_closing(padded, EIGHT, iterations=radius)
+        enclosed = ndi.binary_fill_holes(closed)[radius:-radius, radius:-radius]
+        neighbors = (owners[region] > 0) & ~part
+        blocked = ndi.binary_dilation(neighbors, EIGHT, iterations=3)
+        restored = enclosed & pale[region] & ~blocked & (rgba[region][..., 3] > 0) & (owners[region] == 0)
+        owners[region][restored] = index
+
+
+def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
+    if anchors is None:
+        core, details, mask = find_silhouettes(rgba, grid, max_trim)
+        owners, _ = ndi.label(core, EIGHT)
+    else:
+        mask, background = object_mask(rgba)
+        supports = artwork_seeds(rgba, mask, max(36, round(mask.size * .014)))
+        owners, deep = anchor_owners(mask, anchors, supports)
+        details = {'background': background, 'sticker_count': len(anchors),
+                   'warnings': [], 'segmentation': 'guided_sticker_centers'}
+        if deep:
+            details['warnings'].append(
+                f'POSSIBLE ARTWORK DAMAGE: guided separation crossed {deep} interior pixels'
+            )
+    if details['background'] in ('source_alpha', 'checkerboard_grid') or anchors is not None:
+        owners = attach_fragments(mask, owners, details['background'])
+    if anchors is not None:
+        kind = details['background']
+        near_white_solid = kind == 'solid' and np.median(rgba[0, :, :3]) > 225
+        if kind in ('checkerboard', 'checkerboard_grid') or near_white_solid:
+            fill_checker_gaps(rgba, owners)
+            details['warnings'].append(
+                'POSSIBLE ARTWORK DAMAGE: guided reconstruction of pale contours; inspect the die-cut edge'
+            )
+    if anchors is not None and details['background'] == 'source_alpha' and deep:
+        deleted = trim_dark_join(rgba, mask, owners)
+        if deleted:
+            details['warnings'].append(
+                f'POSSIBLE ARTWORK DAMAGE: removed {deleted} near-black pixels shared across guides'
+            )
+    if details['background'] == 'source_alpha':
+        deep = ndi.binary_erosion(rgba[..., 3] >= 192, EIGHT, iterations=7)
+        removed = deep & (owners == 0)
+        loss = int(removed.sum())
+        details['source_deep_pixels_omitted'] = loss
+        rgb = rgba[..., :3]
+        pale = (rgb.min(axis=2) >= 191) & (np.ptp(rgb, axis=2) <= 64)
+        details['source_deep_pale_pixels_omitted'] = int((removed & pale).sum())
+        if loss:
+            details['warnings'].append(
+                f'POSSIBLE ARTWORK DAMAGE: {loss} deep source-alpha pixels omitted'
+            )
+    tiles, bridged, pixels = connected_tiles(owners)
+    if bridged:
+        details['warnings'].append(
+            f'POSSIBLE ARTWORK DAMAGE: added {pixels} white bridge pixels to attach {bridged} fragments'
+        )
+    details['bridged_fragments'] = bridged
+    details['bridge_pixels'] = pixels
+    return owners > 0, details, tiles

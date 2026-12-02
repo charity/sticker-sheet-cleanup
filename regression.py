@@ -24,18 +24,22 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def contact_sheets(paths, destination):
+def contact_sheets(paths, destination, compare=False):
     destination.mkdir(parents=True, exist_ok=True)
     for offset in range(0, len(paths), 18):
-        canvas = Image.new('RGB', (1440, 850), '#d9d9d9')
+        cell_height = 340 if compare else 280
+        canvas = Image.new('RGB', (1440, cell_height * 3), '#6f6f6f')
         draw = ImageDraw.Draw(canvas)
         for i, path in enumerate(paths[offset:offset + 18]):
-            x, y = i % 6 * 240, i // 6 * 280
-            with Image.open(path) as original:
-                image = original.convert('RGBA')
-            image.thumbnail((232, 249))
-            canvas.paste(image, (x + (240 - image.width) // 2, y + 3), image)
-            draw.text((x + 4, y + 252), f'{offset + i + 1:02}. {path.stem[:34]}', fill='black')
+            x, y = i % 6 * 240, i // 6 * cell_height
+            inputs = [path.parent / 'input.png', path] if compare else [path]
+            for row, input_path in enumerate(inputs):
+                with Image.open(input_path) as original:
+                    image = original.convert('RGBA')
+                image.thumbnail((232, 146 if compare else 249))
+                canvas.paste(image, (x + (240 - image.width) // 2, y + 3 + row * 150), image)
+            name = path.parent.name if compare else path.stem
+            draw.text((x + 4, y + cell_height - 24), f'{offset + i + 1:02}. {name[:34]}', fill='white')
         canvas.save(destination / f'contact-{offset // 18 + 1:02}.jpg', quality=89)
 
 
@@ -59,7 +63,7 @@ def measure(output, expected):
         minimum_gap = gap if minimum_gap is None else min(minimum_gap, gap)
         for border in nonwhite_rim:
             envelope = ndi.binary_fill_holes(piece)
-            rim = envelope & ~ndi.binary_erosion(envelope, STRUCTURE, iterations=border)
+            rim = piece & ~ndi.binary_erosion(envelope, STRUCTURE, iterations=border)
             nonwhite_rim[border] += int((rim & ~np.all(a[expanded] == 255, axis=2)).sum())
     return dict(count=count, substantial=int(np.count_nonzero(sizes[1:] >= 300)),
                 area=int(mask.sum()), exact_count=count == expected, gap=minimum_gap,
@@ -67,7 +71,7 @@ def measure(output, expected):
                 transparent=bool((a[..., 3] == 0).any()), nonwhite_rim=nonwhite_rim)
 
 
-def run_one(path, expected, run_dir, timeout, cli):
+def run_one(path, expected, run_dir, timeout, cli, anchors=None):
     folder = run_dir / path.stem
     folder.mkdir(exist_ok=True)
     copied = folder / 'input.png'
@@ -78,12 +82,22 @@ def run_one(path, expected, run_dir, timeout, cli):
     before = sha256(path)
     started = time.monotonic()
     cmd = [sys.executable, '-B', str(cli), '--copy', '--debug', str(copied)]
-    row = dict(name=path.name, expected=expected, input_sha256=before)
+    if anchors:
+        cmd.extend(('--anchors', json.dumps(anchors)))
+    row = dict(name=path.name, expected=expected, input_sha256=before, guided=anchors is not None)
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         row.update(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
         if output.is_file() and result.returncode == 0:
             row.update(measure(output, expected))
+            report = folder / 'input-report.json'
+            if report.is_file():
+                stages = json.loads(report.read_text()).get('stages', [])
+                details = next((stage['details'] for stage in stages if stage['stage'] == 'normalize'), {})
+                keys = ('background', 'segmentation', 'bridged_fragments', 'bridge_pixels',
+                        'source_deep_pixels_omitted', 'source_deep_pale_pixels_omitted',
+                        'retained_artwork_rgba_preserved', 'warning')
+                row['details'] = {key: details[key] for key in keys if key in details}
     except subprocess.TimeoutExpired:
         row['error'] = f'timed out after {timeout}s'
     except (ValueError, OSError) as exc:
@@ -112,8 +126,19 @@ def main():
     parser.add_argument('--batch', type=int, default=12)
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--timeout', type=int, default=110)
-    parser.add_argument('--contacts', action='store_true')
+    parser.add_argument('--contacts', action='store_true', help='Create contact sheets of original inputs')
+    parser.add_argument('--compare', action='store_true', help='Create before/after sheets from a completed run')
+    parser.add_argument('--guides', type=Path, help='JSON mapping of optional operator-marked sticker centers')
+    parser.add_argument('--guided-only', action='store_true', help='Run only the cases with marked centers')
     args = parser.parse_args()
+    if not 1 <= args.workers <= 8 or args.batch < 1 or args.timeout < 1:
+        parser.error('Specify 1–8 workers and a positive batch size and timeout')
+    if args.compare:
+        paths = sorted(args.run.glob('*/input-clean.png'), key=lambda p: p.parent.name.casefold())
+        if not paths:
+            parser.error(f'No cleanup outputs in {args.run}')
+        contact_sheets(paths, args.run / 'review', compare=True)
+        return 0
     paths = sorted(args.inputs.glob('*.png'), key=lambda p: p.name.casefold())
     if not paths:
         parser.error(f'No PNG inputs in {args.inputs}')
@@ -125,13 +150,39 @@ def main():
     missing = [path.name for path in paths if path.name not in manifest]
     if missing:
         parser.error(f'Missing expected counts for: {missing}')
+    guides = json.loads(args.guides.read_text()) if args.guides else {}
+    if any(len(points) != manifest.get(case) for case, points in guides.items()):
+        parser.error('Each guided case must have one mark per expected sticker')
+    if args.guided_only:
+        if not guides:
+            parser.error('--guided-only requires a nonempty --guides file')
+        paths = [path for path in paths if path.name in guides]
+    signature = args.run / 'run.json'
+    sources = sorted(args.cli.resolve().parent.glob('*.py'))
+    current = {'cli_sha256': {source.name: sha256(source) for source in sources},
+               'manifest_sha256': sha256(args.manifest),
+               'guides_sha256': sha256(args.guides) if args.guides else None,
+               'guided_only': args.guided_only, 'inputs': str(args.inputs.resolve())}
+    if signature.exists() and json.loads(signature.read_text()) != current:
+        parser.error('Run settings or code changed. Use a fresh --run directory.')
+    if not signature.exists():
+        signature.write_text(json.dumps(current, indent=2, sort_keys=True) + '\n')
     checkpoint = args.run / 'results.jsonl'
     finished = {json.loads(line)['name'] for line in checkpoint.read_text().splitlines()} if checkpoint.exists() else set()
     todo = [path for path in paths if path.name not in finished][:args.batch]
     with checkpoint.open('a') as log, ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run_one, path, manifest.get(path.name), args.run, args.timeout, args.cli.resolve()) for path in todo]
+        futures = {
+            pool.submit(run_one, path, manifest[path.name], args.run, args.timeout,
+                        args.cli.resolve(), guides.get(path.name)): path
+            for path in todo
+        }
         for future in as_completed(futures):
-            row = future.result()
+            try:
+                row = future.result()
+            except (OSError, ValueError) as exc:
+                path = futures[future]
+                row = dict(name=path.name, expected=manifest[path.name], error=str(exc), seconds=0,
+                           geometry_pass=False)
             log.write(json.dumps(row) + '\n')
             log.flush()
             os.fsync(log.fileno())

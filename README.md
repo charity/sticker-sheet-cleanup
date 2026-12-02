@@ -1,62 +1,43 @@
-# Sheet Cleanup build 025 — experimental regression repair
+# Sticker Sheet Cleanup
 
-This build addresses the destructive white/transparent confusion and the incorrectly accepted merged sticker counts in build 022.
+Sticker Sheet Cleanup is a Python CLI for preparing sticker-sheet PNGs. Full cleanup removes the inferred background, rebuilds a pure-white die-cut border, and outputs a 7:4 RGBA PNG. It moves whole stickers when necessary to make transparent gutters. Artwork pixels retained in the masks keep their original RGB and alpha values.
 
-Changes:
-- Lossless existing-alpha path retains all source RGB and opaque interior pixels; trims at most 3 px from exterior contours to recover 5 px transparent clearance. It retains existing white die-cut borders rather than recreating them destructively.
-- Detects suspicious wide merged alpha components and routes them through layout-aware segmentation.
-- Layout-aware watershed supports limited perimeter shaving (up to 3 px) for closely spaced silhouettes and refuses cuts through more than 1500 deep pixels. This threshold is experimental; do not run unattended on valuable originals.
-- Fixes `KeyError: separated_components` on the layout path.
-- Adds final independent alpha-component verification and five-pixel clearance enforcement. This prevents a falsely reported success where eight stickers remain connected as four.
-- Colored ribbon contour handling remains available for uneven 4-over-3 sheets.
+## Install on macOS
 
-**Use `--copy` only**. Some source sheets with extensive touching/overlap still fail closed. `psych slopocalypse fatigue 8.png` is known unresolved: it contains two large connected alpha regions spanning eight stickers; the grid watershed would cut through 13,540 deep pixels and is rejected.
+Use Python 3.11 or newer and install the dependencies into a virtual environment.
 
-Run:
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
 
-    python3 sheet_cleanup.py --copy "sheet.png"
+## Run
 
-Dependencies: Python 3, Pillow, numpy, scipy, opencv-python, scikit-image.
+```bash
+.venv/bin/python sheet_cleanup.py --plan sheet.png
+.venv/bin/python sheet_cleanup.py --copy --debug --verbose sheet.png
+.venv/bin/python sheet_cleanup.py sheet.png
+.venv/bin/python sheet_cleanup.py --revert sheet.png
+```
 
-The `verify_regression.py` script checks component count and clearance. Its source-interior metric only applies to source images with actual alpha; printed checkerboard images are fully opaque and cannot be compared that way.
+- `--copy` writes `sheet-clean.png`. An existing copy is kept.
+- An in-place run saves the exact source bytes under `.originals/sheet-orig.png`. Later generations use `sheet-orig.2.png`, `sheet-orig.3.png`, and so on. `--revert` restores the newest generation. `--revert --plan` lists the backup that would be restored.
+- Full cleanup defaults to a 5 px white border and a 5 px preferred gutter. Use `--border 4` for a 4 px border or `--gap 3` for a 3 px gutter.
+- `--step background`, `--step strip`, `--step border`, and `--step separate` process one stage and keep the source dimensions. Their `--*-only` aliases also work.
+- When touching stickers form a known regular grid, use `--grid 4x2` or the appropriate column and row count.
+- For ambiguous or uneven layouts, use `--anchors '[[0.2,0.25],[0.75,0.25],[0.45,0.7]]'` with one `[x,y]` coordinate inside each sticker, measured from the upper left as fractions of the canvas dimensions.
+- Inspect any `POSSIBLE ARTWORK DAMAGE` warnings and the PNG on a contrasting background. Cuts and bridges can alter printed edges. Baked pixels with the same color as the artwork can be ambiguous, and artwork already absent from the source cannot be recovered.
 
-## Build 024: aggressive recovery
+## Regression testing
 
-When an existing-alpha sheet contains merged stickers, layout segmentation now permits
-cuts through opaque interior pixels instead of refusing. Such cuts print a
-`WARNING ... POSSIBLE ARTWORK DAMAGE` with an estimated deep-pixel count.
-The source is backed up when processing in-place; use `--copy` for trial runs.
-Use `--debug` to save a JSON report. WARNING: a successful run is not proof
-that the art is intact. Inspect warned sheets, especially cuts near text.
+Extract the supplied fixture archive next to this file so its PNGs are inside `regression-inputs/`. The corpus contains 84 sticker sheets and two screenshots. Each expected count comes from source review.
 
-Regression: 16/16 supplied baseline sheets processed with `--copy`, including
-`psych slopocalypse fatigue 8.png` (13,540 deep pixels flagged). The latter
-has visibly rough cut artifacts and should be inspected before printing.
-Existing checkerboard and colored-rim routes remain unchanged from build 023.
+```bash
+.venv/bin/python -m unittest -v test_cleanup
+.venv/bin/python regression.py --run regression-runs/automatic --batch 18
+.venv/bin/python regression.py --run regression-runs/guided --batch 18 \
+  --guides regression-guides.json
+.venv/bin/python regression.py --run regression-runs/guided --compare
+```
 
-## Build 025: OpenCV dependency fix
-
-The colored-ribbon path no longer imports `cv2`. Its saturation threshold,
-connected components and closed-rim fill use NumPy and SciPy instead.
-Required packages: `Pillow numpy scipy scikit-image`.
-On macOS, install for the *same interpreter* used to run the script:
-
-    python3 -m pip install Pillow numpy scipy scikit-image
-
-If your command is `python sheet_cleanup.py`, use `python -m pip ...`.
-
-## Build 027 change: detached artwork fragments
-
-Some illustrated stickers contain intentionally detached coins, gravel, shadows, or
-other satellite artwork. Earlier builds counted these as extra stickers and failed.
-Build 027 connects satellite components (100-~2600 pixels, within 45 pixels of a
-main silhouette) using narrow white bridges. It prints a WARNING with pixel counts
-and coordinates so the resulting edge can be reviewed. This is a deliberate
-potentially destructive repair, not a claim of pixel-perfect reconstruction.
-
-The exact `ribbons every tax haven 7.png` failure was reproduced and fixed.
-The resulting image has seven substantial connected stickers and passed the
-5-pixel gap verifier. Tested against 17 input sheets in the local regression set.
-Use `--copy --debug` to inspect before replacing originals.
-
-Build 027: final inward white rim normalization and pixel-level rim verification. Existing canvas dimensions retained. Tested on five Mario sheets.
+Repeat each batch command with the same run directory until all 86 results are recorded in `results.jsonl`. Each case uses a copy. The runner saves its result before advancing and leaves per-case debug reports. The comparison command makes contact sheets for visual review. The fixture PNGs and rendered results are Git-ignored.
