@@ -37,6 +37,8 @@ Extract the supplied fixture archive next to this file so its PNGs are inside `r
 .venv/bin/python regression.py --run regression-runs/automatic --batch 18
 .venv/bin/python regression.py --run regression-runs/guided --batch 18 \
   --guides regression-guides.json
+.venv/bin/python regression.py --run regression-runs/guided \
+  --guides regression-guides.json --check
 .venv/bin/python regression.py --run regression-runs/guided --compare
 ```
 

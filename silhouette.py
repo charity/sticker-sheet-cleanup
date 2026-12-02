@@ -140,6 +140,10 @@ def opaque_foreground(rgb, allow_grid=True):
         if np.ptp(color) <= 10 and color.min() > 220:
             likely_background &= spread <= 12
         kind = 'solid'
+        if color.max() <= 14:
+            # Low-contrast halos on a dark matte are exterior debris. Strong
+            # contours enclose and retain darker pixels inside the stickers.
+            likely_background |= (pixel.max(axis=2) <= 38) & (spread <= 15)
     elif edge_neutral.mean() > .76 and low >= 92:
         # Across checker sizes the border identifies the range of neutral squares.
         # Recover enclosed white and ivory after the foreground outline is closed.
@@ -425,12 +429,13 @@ def anchor_owners(mask, anchors, supports=()):
     return labels, int(np.count_nonzero(seam & (distance > 4)))
 
 
-def attach_fragments(mask, owners, background):
+def attach_fragments(rgba, mask, owners, background, guided=False):
     """Allocate detached source fragments to the nearest retained silhouette."""
     distances, indices = ndi.distance_transform_edt(owners == 0, return_indices=True)
     labels, _ = ndi.label(mask, EIGHT)
     bonded = set(np.unique(labels[owners > 0]))
-    limit = round(min(mask.shape) * (.15 if background == 'source_alpha' else .06))
+    from_alpha = background == 'source_alpha'
+    limit = round(min(mask.shape) * (.15 if from_alpha or guided else .06))
     for index, region in enumerate(ndi.find_objects(labels), 1):
         if index in bonded:
             continue
@@ -442,9 +447,16 @@ def attach_fragments(mask, owners, background):
         xs += region[1].start
         closest = int(distances[ys, xs].argmin())
         y, x = ys[closest], xs[closest]
-        if distances[y, x] <= limit:
-            owner = owners[tuple(indices[:, y, x])]
-            owners[region][fragment] = owner
+        separation = distances[y, x]
+        if separation > limit:
+            continue
+        if not from_alpha and separation > 10:
+            rgb = rgba[region][..., :3][fragment]
+            evidence = (rgb.max(axis=1) < 187) | (np.ptp(rgb, axis=1) > 20)
+            if evidence.mean() < .20:
+                continue
+        owner = owners[tuple(indices[:, y, x])]
+        owners[region][fragment] = owner
     return owners
 
 
@@ -497,8 +509,14 @@ def trim_dark_join(rgba, mask, owners):
             continue
         present = np.bincount(owners[box][part])
         if np.count_nonzero(present[1:] > max(80, area * .035)) >= 2:
-            owners[box][part] = 0
-            removed += area
+            y, x = box
+            region = np.s_[max(0, y.start - 8):y.stop + 8, max(0, x.start - 8):x.stop + 8]
+            patch = pieces[region] == index
+            halo = ndi.binary_dilation(patch, EIGHT, iterations=8)
+            neutral = np.ptp(rgba[region][..., :3], axis=2) < 19
+            trim = halo & (patch | neutral) & (owners[region] > 0)
+            owners[region][trim] = 0
+            removed += int(trim.sum())
     return removed
 
 
@@ -537,7 +555,7 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
                 f'POSSIBLE ARTWORK DAMAGE: guided separation crossed {deep} interior pixels'
             )
     if details['background'] in ('source_alpha', 'checkerboard_grid') or anchors is not None:
-        owners = attach_fragments(mask, owners, details['background'])
+        owners = attach_fragments(rgba, mask, owners, details['background'], guided=anchors is not None)
     if anchors is not None:
         kind = details['background']
         near_white_solid = kind == 'solid' and np.median(rgba[0, :, :3]) > 225
@@ -550,7 +568,7 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
         deleted = trim_dark_join(rgba, mask, owners)
         if deleted:
             details['warnings'].append(
-                f'POSSIBLE ARTWORK DAMAGE: removed {deleted} near-black pixels shared across guides'
+                f'POSSIBLE ARTWORK DAMAGE: trimmed {deleted} near-black and neutral pixels shared across guides'
             )
     if details['background'] == 'source_alpha':
         deep = ndi.binary_erosion(rgba[..., 3] >= 192, EIGHT, iterations=7)

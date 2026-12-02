@@ -129,6 +129,7 @@ def main():
     parser.add_argument('--contacts', action='store_true', help='Create contact sheets of original inputs')
     parser.add_argument('--compare', action='store_true', help='Create before/after sheets from a completed run')
     parser.add_argument('--guides', type=Path, help='JSON mapping of optional operator-marked sticker centers')
+    parser.add_argument('--check', action='store_true', help='Exit unsuccessfully for incomplete runs or failed cases')
     parser.add_argument('--guided-only', action='store_true', help='Run only the cases with marked centers')
     args = parser.parse_args()
     if not 1 <= args.workers <= 8 or args.batch < 1 or args.timeout < 1:
@@ -169,7 +170,16 @@ def main():
         signature.write_text(json.dumps(current, indent=2, sort_keys=True) + '\n')
     checkpoint = args.run / 'results.jsonl'
     finished = {json.loads(line)['name'] for line in checkpoint.read_text().splitlines()} if checkpoint.exists() else set()
-    todo = [path for path in paths if path.name not in finished][:args.batch]
+    remaining = [path for path in paths if path.name not in finished]
+    if args.check:
+        if not checkpoint.exists():
+            parser.error('No results to check')
+        records = [json.loads(line) for line in checkpoint.read_text().splitlines()]
+        failures = [row for row in records if not row.get('geometry_pass')]
+        print(f'{len(records) - len(failures)}/{len(paths)} passed, {len(remaining)} pending, '
+              f'{len(failures)} failed')
+        return int(bool(remaining or failures))
+    todo = remaining[:args.batch]
     with checkpoint.open('a') as log, ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = {
             pool.submit(run_one, path, manifest[path.name], args.run, args.timeout,
