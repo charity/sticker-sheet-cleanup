@@ -1,0 +1,17 @@
+{
+  "cli_sha256": {
+    "alpha_preserve.py": "cc1b0469d332d387ab3cdb16ba1c368e0d324bf072f5deccfef15ac9fd6a6f93",
+    "final_verify.py": "733fddccb6897ab7edc927d18e46cbda21ab61e8b6343ce819cce5653210df44",
+    "layout_segmentation.py": "1d88d6a760333f7c3ac9c119d651d208617267c408f7131e74259eec63f21ab0",
+    "regression.py": "8446b3ffa9d4e1de4815f7d78ba55432223db1a5a89886e770f4fdd0a64ad8d2",
+    "ribbon_segmentation.py": "3db9c22cc9e8b80d50e0295c91e5fed8aca9b7f629fe235dde4ff1f46c25cd87",
+    "sheet_cleanup.py": "dfc67d316bc8e9207846178fda17b41e1a7b4356ad76ba3deb2685f89416d9b2",
+    "silhouette.py": "aae0ca8dc407acb96b26dbb64bbd2387e109784414764b74c09afef45fcb94fc",
+    "test_cleanup.py": "d9e77cb8c16b4c59203b53439133f54412c1efd5c5e5f79de3accc4566647820",
+    "verify_regression.py": "a552e50909af0d062648c1360096a081590c74ce1d3a8c4047d1dc28a789a5a7"
+  },
+  "guided_only": false,
+  "guides_sha256": null,
+  "inputs": "regression-inputs",
+  "manifest_sha256": "b420963118b85a0f4d6a1ada77594b06b703994f16068a2c3aaaafa67760456b"
+}
