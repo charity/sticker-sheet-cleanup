@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
 
 from regression import measure
+from sheet_cleanup import cleanup_review
 
 CLI = Path(__file__).with_name('sheet_cleanup.py')
 IVORY = (252, 239, 216, 255)
@@ -109,9 +110,16 @@ class CleanupTests(unittest.TestCase):
         original = self.root / 'touching.png'
         self.draw_sheet(original, joins=True)
         anchors = json.dumps([[.15, .25], [.43, .25], [.34, .71]])
-        result = self.cli('--anchors', anchors, '--copy', original)
-        self.assertIn('POSSIBLE ARTWORK DAMAGE', result.stdout)
+        result = self.cli('--anchors', anchors, '--copy', '--verbose', original)
+        self.assertIn('NOTE touching.png: Artwork may have changed near an edge or join', result.stderr)
+        self.assertIn('Inspect the result before printing.', result.stderr)
         self.geometry(self.root / 'touching-clean.png', 3)
+
+    def test_review_threshold_and_overlapping_counts(self):
+        self.assertIsNone(cleanup_review({'separation_pixels': 149, 'source_deep_pixels_omitted': 146}))
+        note = cleanup_review({'separation_pixels': 150, 'source_deep_pixels_omitted': 148})
+        self.assertIn('(150 pixels flagged)', note)
+        self.assertEqual(note.count('Inspect the result'), 1)
 
     def test_replaces_thick_and_thin_rims_independently(self):
         source = self.root / 'mixed.png'
@@ -167,7 +175,8 @@ class CleanupTests(unittest.TestCase):
         ImageDraw.Draw(source).rectangle((56, 147, 63, 154), fill=dot)
         source.save(original)
         result = self.cli('--copy', original)
-        self.assertIn('white bridge', result.stdout)
+        self.assertEqual(result.stdout, 'OK detached.png\n')
+        self.assertEqual(result.stderr, '')
         output = self.root / 'detached-clean.png'
         self.geometry(output, 3)
         data = np.asarray(Image.open(output).convert('RGBA'))

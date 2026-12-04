@@ -96,7 +96,8 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=N
                 details = next((stage['details'] for stage in stages if stage['stage'] == 'normalize'), {})
                 keys = ('background', 'segmentation', 'bridged_fragments', 'bridge_pixels',
                         'source_deep_pixels_omitted', 'source_deep_pale_pixels_omitted',
-                        'retained_artwork_rgba_preserved', 'replaced_white_borders', 'warning')
+                        'retained_artwork_rgba_preserved', 'replaced_white_borders',
+                        'separation_pixels', 'review_note', 'guided_trim_pixels')
                 row['details'] = {key: details[key] for key in keys if key in details}
     except subprocess.TimeoutExpired:
         row['error'] = f'timed out after {timeout}s'

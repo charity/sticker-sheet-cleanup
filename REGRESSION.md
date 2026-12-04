@@ -39,3 +39,9 @@ The six Puzzle inputs added on December 3 extend the suite to 92 cases. Build 02
 | `puzzle snarkitect 5 2.png` | 6 | 6 |
 
 Both processing modes detected the same 29 old rims. In `--strip-only` the source dimensions and RGBA of retained pixels were verified. Full cleanup rebuilt a 5 px pure-white rim on all 33 stickers. The original, stripped and rebuilt outputs were compared visually on a dark background. The local comparison is in `regression-runs/rc2-puzzles-final/strip-and-rebuild.jpg`. Older visual exceptions remain recorded above.
+
+## Build 029 release candidate 3
+
+Build 029 rc3 passed 91 of 98 cases automatically and all 98 with the existing guides. All seven CLI tests passed. The six Poe sheets include the reported failures and context images. They needed zero guides, kept their expected counts of 7, 4, 5, 5, 5, and 5, and had zero protected opaque interior pixels omitted. All six were pixel-identical after a second cleanup. The local comparison is in `regression-runs/poe-rc3-spot/comparison.jpg`.
+
+The attached “about suffering” sheet was already split. Its uncut `.originals` backup reproduced the 644-pixel separation flag in rc2 and supplied the regression input. The failed sheets already contained distinct sticker silhouettes. In rc2, fringe around the rim defeated the initial border check and the later splitter treated high-contrast sections inside art as separate stickers. Rc3 checks the artwork-facing side of those rims before attempting a split.

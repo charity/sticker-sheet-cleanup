@@ -308,8 +308,8 @@ def artwork_seeds(rgba, foreground, minimum):
     return results
 
 
-def has_complete_white_rims(rgba, labels, ids):
-    """Recognize already separated stickers with a finished die-cut rim."""
+def has_independent_bordered_artwork(rgba, labels, ids):
+    """Protect stickers whose artwork is already enclosed by its own white rim."""
     if len(ids) < 2:
         return False
     boxes = ndi.find_objects(labels)
@@ -318,7 +318,12 @@ def has_complete_white_rims(rgba, labels, ids):
         piece = labels[box] == index
         outer = ndi.binary_fill_holes(piece)
         rim = piece & ~ndi.binary_erosion(outer, EIGHT, iterations=4)
-        if not np.all(rgba[box][rim] == 255):
+        colors = rgba[box]
+        if np.all(colors[rim] == 255):
+            continue
+        # A rough alpha fringe may hide a complete rim from the outside.
+        # The same artwork-facing test used for stripping can certify it.
+        if np.array_equal(strip_white_rim(colors[..., :3], piece, 24), piece):
             return False
     return True
 
@@ -339,9 +344,9 @@ def find_silhouettes(rgba, grid=None):
     distance = ndi.distance_transform_edt(primary).astype(np.float32)
     baseline_count = len(main_ids)
     expected = grid[0] * grid[1] if grid else None
-    warnings = []
+    separation_pixels = 0
     split_done = (expected is None and background == 'source_alpha'
-                  and has_complete_white_rims(rgba, labels, main_ids))
+                  and has_independent_bordered_artwork(rgba, labels, main_ids))
     minimum = max(36, round(mask.size * .019))
     irregular = sizes[main_ids].max() > median * 1.45 or sizes[main_ids].min() < median * .43
     if not split_done and (baseline_count < 4 or irregular or len(ids) > baseline_count or expected):
@@ -372,8 +377,7 @@ def find_silhouettes(rgba, grid=None):
                 except ValueError:
                     continue
                 primary = cut
-                if deep:
-                    warnings.append(f'POSSIBLE ARTWORK DAMAGE: separation cut through {deep} interior pixels')
+                separation_pixels = deep
                 split_done = True
                 break
 
@@ -406,8 +410,7 @@ def find_silhouettes(rgba, grid=None):
             best = cut_with_markers(primary, distance, grid_markers(distance, grid))
         if best is not None:
             primary, deep = best
-            if deep:
-                warnings.append(f'POSSIBLE ARTWORK DAMAGE: separation cut through {deep} interior pixels')
+            separation_pixels = deep
     labels, count = ndi.label(primary, EIGHT)
     if count == 1:
         rows, cols = np.where(primary)
@@ -420,7 +423,7 @@ def find_silhouettes(rgba, grid=None):
             piece = ndi.binary_fill_holes(piece)
         core[box] |= piece & (rgba[box][..., 3] > 0)
     return core, {'background': background, 'sticker_count': count,
-                  'warnings': warnings, 'segmentation': 'silhouette_components'}, mask
+                  'separation_pixels': separation_pixels, 'segmentation': 'silhouette_components'}, mask
 
 
 def anchor_owners(mask, anchors, supports=()):
@@ -613,11 +616,7 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
         supports = artwork_seeds(rgba, mask, max(36, round(mask.size * .014)))
         owners, deep = anchor_owners(mask, anchors, supports)
         details = {'background': background, 'sticker_count': len(anchors),
-                   'warnings': [], 'segmentation': 'guided_sticker_centers'}
-        if deep:
-            details['warnings'].append(
-                f'POSSIBLE ARTWORK DAMAGE: guided separation crossed {deep} interior pixels'
-            )
+                   'separation_pixels': deep, 'segmentation': 'guided_sticker_centers'}
     if details['background'] in ('source_alpha', 'checkerboard_grid') or anchors is not None:
         owners = attach_fragments(rgba, mask, owners, details['background'], guided=anchors is not None)
     if anchors is not None:
@@ -625,15 +624,10 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
         near_white_solid = kind == 'solid' and np.median(rgba[0, :, :3]) > 225
         if kind in ('checkerboard', 'checkerboard_grid') or near_white_solid:
             fill_checker_gaps(rgba, owners)
-            details['warnings'].append(
-                'POSSIBLE ARTWORK DAMAGE: guided reconstruction of pale contours; inspect the die-cut edge'
-            )
+            details['reconstructed_pale_contours'] = True
     if anchors is not None and details['background'] == 'source_alpha' and deep:
         deleted = trim_dark_join(rgba, mask, owners)
-        if deleted:
-            details['warnings'].append(
-                f'POSSIBLE ARTWORK DAMAGE: trimmed {deleted} near-black and neutral pixels shared across guides'
-            )
+        details['guided_trim_pixels'] = deleted
     rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim)
     owners[rim_pixels] = 0
     details['replaced_white_borders'] = replaced
@@ -645,15 +639,7 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
         rgb = rgba[..., :3]
         pale = (rgb.min(axis=2) >= 191) & (np.ptp(rgb, axis=2) <= 64)
         details['source_deep_pale_pixels_omitted'] = int((removed & pale).sum())
-        if loss:
-            details['warnings'].append(
-                f'POSSIBLE ARTWORK DAMAGE: {loss} deep source-alpha pixels omitted'
-            )
     tiles, bridged, pixels = connected_tiles(owners)
-    if bridged:
-        details['warnings'].append(
-            f'POSSIBLE ARTWORK DAMAGE: added {pixels} white bridge pixels to attach {bridged} fragments'
-        )
     details['bridged_fragments'] = bridged
     details['bridge_pixels'] = pixels
     return owners > 0, details, tiles

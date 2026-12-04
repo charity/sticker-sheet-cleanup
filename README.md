@@ -26,11 +26,11 @@ python3 -m venv .venv
 - `--step background`, `--step strip`, `--step border`, and `--step separate` process one stage and keep the source dimensions. Their `--*-only` aliases also work. Use `--strip-only` to remove detected rims without adding a new border.
 - When touching stickers form a known regular grid, use `--grid 4x2` or the appropriate column and row count.
 - For ambiguous or uneven layouts, use `--anchors '[[0.2,0.25],[0.75,0.25],[0.45,0.7]]'` with one `[x,y]` coordinate inside each sticker, measured from the upper left as fractions of the canvas dimensions.
-- Inspect any `POSSIBLE ARTWORK DAMAGE` warnings and the PNG on a contrasting background. Cuts and bridges can alter printed edges. Baked pixels with the same color as the artwork can be ambiguous, and artwork already absent from the source cannot be recovered.
+- Standard output reports `OK filename` on success. Review notes go to standard error when cleanup flags 150 or more pixels or reconstructs a pale edge using guides. Use `--verbose` to see smaller changes, or `--debug` for the detailed counts. Inspect flagged areas before printing. Baked pixels with the same color as the artwork can be ambiguous, and artwork already absent from the source cannot be recovered.
 
 ## Regression testing
 
-Extract the supplied fixture archive next to this file so its PNGs are inside `regression-inputs/`. The original fixture archive contains 84 sticker sheets and two screenshots. The six Puzzle sheets extend that set to 92 cases when placed in the same folder. Each expected count comes from source review.
+Extract the supplied fixture archive next to this file so its PNGs are inside `regression-inputs/`. The original fixture archive contains 84 sticker sheets and two screenshots. Six Puzzle sheets and six Poe sheets extend that set to 98 cases when placed in the same folder. The Poe fixtures include the uncut backup of the “about suffering” sheet. Each expected count comes from source review.
 
 ```bash
 .venv/bin/python -m unittest -v test_cleanup

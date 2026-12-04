@@ -1631,6 +1631,25 @@ def protected_cleanup(image, border=5, gap=5, max_trim=24, grid=None, log=None):
         raise ValueError(f'Output has {large} substantial components, expected {len(good)}; refusing to publish. Original unchanged.')
     return Image.fromarray(output),{'sticker_count':len(good),'separated_components':large,'protected_pixels':int(coremask.sum()),'interior_deleted_pixels':0,'background':bginfo,'border_px':border,'preferred_gap_px':gap,'status':'cleaned', **({'warning':'Possible artwork alteration: '+ '; '.join(satellite_warnings)+'. Inspect output.'} if satellite_warnings else {})},coremask
 
+def cleanup_review(details, minimum_pixels=150):
+    changes = []
+    # These estimates can describe the same pixels. Use the largest count
+    # instead of counting the separation cut and the lost pixels twice.
+    affected = max(details.get('separation_pixels', 0),
+                   details.get('source_deep_pixels_omitted', 0),
+                   details.get('guided_trim_pixels', 0))
+    if affected >= minimum_pixels:
+        changes.append(f'Artwork may have changed near an edge or join ({affected:,} pixels flagged)')
+    bridge = details.get('bridge_pixels', 0)
+    if bridge >= minimum_pixels:
+        changes.append(f'Cleanup added white bridges to detached pieces ({bridge:,} pixels)')
+    if details.get('reconstructed_pale_contours'):
+        changes.append('Cleanup reconstructed some pale edges')
+    if changes:
+        return '. '.join(changes) + '. Inspect the result before printing.'
+    return None
+
+
 def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=None):
     current = image.convert('RGBA')
     report = {'stages':[]}
@@ -1657,9 +1676,9 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
             details['separated_components'] = ndi.label(rendered[..., 3] > 0, STRUCTURE)[1]
             if details['sticker_count'] != details['separated_components']:
                 raise RuntimeError('Final layout changed the sticker count')
-            if details['warnings']:
-                details['warning'] = ' '.join(details['warnings'])
-                log(details['warning'])
+            review = cleanup_review(details)
+            if review:
+                details['review_note'] = review
             report['stages'].append({'stage':'normalize','details':details})
             log(f"Verification: {details['sticker_count']} stickers, {details['separated_components']} separated components")
         else:
@@ -1714,7 +1733,7 @@ def revert_one(path, plan=False, verbose=False):
             raise OSError(f'Restored {path}, but could not remove backup {backup}: {exc}') from exc
     finally:
         temp.unlink(missing_ok=True)
-    print(f'RESTORED {path.name} from {backup.name} (processed image overwritten)')
+    print(f'OK {path.name}' + (f' — restored from {backup.name}' if verbose else ''))
 
 
 def cli(argv=None):
@@ -1866,9 +1885,19 @@ def cli(argv=None):
                     report.update(input=str(path),output=str(output),backup=str(backup) if not args.copy else None)
                     (path.parent/(path.stem+'-report.json')).write_text(json.dumps(report,indent=2,default=str)+'\n')
             finally:Path(tmp).unlink(missing_ok=True)
-            warnings=[z['details'].get('warning') for z in report['stages'] if 'details' in z and z['details'].get('warning')]
-            for warning in warnings: print('WARNING '+path.name+': '+warning)
-            print(f'OK {path.name}: {step}; output={output.name}'+(f'; backup={backup.name}' if not args.copy else ''))
+            for stage in report['stages']:
+                details = stage.get('details', {})
+                review = details.get('review_note')
+                if review is None and args.verbose:
+                    review = cleanup_review(details, minimum_pixels=1)
+                if review:
+                    print(f'NOTE {path.name}: {review}', file=sys.stderr)
+            success = f'OK {path.name}'
+            if args.verbose:
+                success += f' — {step}, output {output.name}'
+                if not args.copy:
+                    success += f', backup {backup.name}'
+            print(success)
         except Exception as e:
             failures+=1
             print(f'ERROR {path.name}: {type(e).__name__}: {e}\n  Stage: {step}\n  Original: not intentionally modified if processing failed.\n  Next: inspect the named condition; for touching stickers try --grid CxR; use --plan to inspect the intended actions.',file=sys.stderr)
