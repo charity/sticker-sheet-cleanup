@@ -200,6 +200,57 @@ def strip_white_rim(rgb, mask, width):
     return mask
 
 
+def white_fringe_mask(rgba):
+    """Select shallow pale residue open to the exterior transparency."""
+    visible = rgba[..., 3] > 0
+    if visible.all():
+        raise ValueError('White fringe cleanup needs a transparent PNG. Run --background-only first.')
+    rgb = rgba[..., :3]
+    pale = (rgb.min(axis=2) >= 165) & (np.ptp(rgb, axis=2) <= 45)
+    labels, _ = ndi.label(visible, EIGHT)
+    areas = np.bincount(labels.ravel())
+    substantial = areas > 36
+    substantial[0] = False
+    near_artwork = ndi.binary_dilation(substantial[labels], EIGHT, iterations=6)
+    removed = np.zeros(visible.shape, dtype=bool)
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        piece = labels[box] == index
+        pale_piece = piece & pale[box]
+        if not substantial[index]:
+            if np.array_equal(pale_piece, piece) and (piece & near_artwork[box]).any():
+                removed[box] |= piece
+            continue
+
+        # Measure from the exterior, so white surrounding a transparent
+        # detail inside a sticker is outside the scope of the cleanup.
+        envelope = np.pad(ndi.binary_fill_holes(piece, EIGHT), 1)
+        depth = ndi.distance_transform_cdt(envelope, metric='chessboard')[1:-1, 1:-1]
+        edge = pale_piece & (depth == 1)
+        if not edge.any() or not np.array_equal(strip_white_rim(rgb[box], piece, 24), piece):
+            continue
+
+        islands, _ = ndi.label(pale_piece, EIGHT)
+        candidates = np.setdiff1d(np.unique(islands[edge]), np.unique(islands[depth > 6]))
+        trim = np.isin(islands, candidates)
+        if not trim.any():
+            continue
+
+        # A genuine edge detail can be pale. If trimming would split the
+        # sticker, proceed only when the detached bits are tiny exterior flecks.
+        after, count = ndi.label(piece & ~trim, EIGHT)
+        if not count:
+            continue
+        if count > 1:
+            sizes = np.bincount(after.ravel())
+            largest = sizes[1:].argmax() + 1
+            flakes = (after != largest) & (after != 0)
+            if (depth[flakes] > 6).any() or sizes[1:].sum() - sizes[largest] > 36:
+                continue
+            trim |= flakes
+        removed[box] |= trim
+    return removed
+
+
 def object_mask(rgba, allow_grid=True):
     alpha = rgba[..., 3]
     rgb = rgba[..., :3]

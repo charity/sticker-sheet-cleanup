@@ -1251,11 +1251,11 @@ def process_file(path, output_dir=None, border=6, background='auto', preview=Fal
     return report
 
 # Public pipeline: stages can run separately or as a complete workflow.
-STAGES = ('background', 'strip', 'border', 'separate')
+STAGES = ('background', 'strip', 'border', 'separate', 'cleanup')
 
 def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None):
     log = verbose or (lambda message: None)
-    from silhouette import find_silhouettes, object_mask, strip_owner_rims
+    from silhouette import find_silhouettes, object_mask, strip_owner_rims, white_fringe_mask
 
     rgba = np.array(image.convert('RGBA'))
     mask = rgba[..., 3] > 0
@@ -1270,6 +1270,12 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
         return Image.fromarray(rgba), {'stage': 'background', 'background': kind}
     if not mask.any():
         raise ValueError('No visible artwork remains. Check the background removal output.')
+    if step == 'cleanup':
+        removed = white_fringe_mask(rgba)
+        pixels = int(removed.sum())
+        rgba[removed] = 0
+        log(f'Removed {pixels:,} pixels of exterior pale residue')
+        return Image.fromarray(rgba), {'stage': 'cleanup', 'white_fringe_pixels_removed': pixels}
     if step == 'strip':
         log(f'Strip: removing old perimeter material (maximum {max_trim}px)')
         if max_trim == 0:
@@ -1742,6 +1748,7 @@ def cli(argv=None):
     p.add_argument('--step',choices=(*STAGES,'all'),default='all',help='Run only one stage (default: all)')
     p.add_argument('--background-only',action='store_true',help='Alias for --step background')
     p.add_argument('--strip-only',action='store_true',help='Alias for --step strip')
+    p.add_argument('--cleanup', action='store_true', help='Remove pale edge residue from transparent PNGs')
     p.add_argument('--border-only',action='store_true',help='Alias for --step border')
     p.add_argument('--separate-only',action='store_true',help='Alias for --step separate')
     p.add_argument('--revert',action='store_true',help='Restore newest backup from .originals and overwrite the current image')
@@ -1756,7 +1763,7 @@ def cli(argv=None):
     p.add_argument('--debug',action='store_true',help='Write a JSON report alongside output')
     args=p.parse_args(argv)
     if args.revert:
-        if args.copy or args.debug or args.grid or args.anchors or args.step != 'all' or any((args.background_only,args.strip_only,args.border_only,args.separate_only)):
+        if args.copy or args.debug or args.grid or args.anchors or args.step != 'all' or any((args.background_only,args.strip_only,args.border_only,args.separate_only,args.cleanup)):
             p.error('--revert cannot be combined with processing-stage, --grid, --copy, or --debug options')
         if not args.images:
             p.error('--revert requires a PNG filename or directory')
@@ -1784,9 +1791,10 @@ def cli(argv=None):
                 failures += 1
                 print(f'ERROR reverting {path.name}: {type(exc).__name__}: {exc}\n  Current image: not overwritten unless restoration succeeded.\n  Next: check .originals for a valid backup.', file=sys.stderr)
         return 1 if failures else 0
-    aliases=[(args.background_only,'background'),(args.strip_only,'strip'),(args.border_only,'border'),(args.separate_only,'separate')]
+    aliases=[(args.background_only,'background'),(args.strip_only,'strip'),(args.border_only,'border'),(args.separate_only,'separate'),
+             (args.cleanup,'cleanup')]
     chosen=[name for active,name in aliases if active]
-    if len(chosen)>1 or (chosen and args.step!='all'):p.error('Choose one stage via --step or one --*-only flag')
+    if len(chosen)>1 or (chosen and args.step!='all'):p.error('Choose a single processing stage')
     step=chosen[0] if chosen else args.step
     if not 3<=args.gap<=100:p.error('--gap must be at least 3 pixels')
     if not 0<=args.border<=24:p.error('--border must be 0..24 pixels')
@@ -1828,7 +1836,10 @@ def cli(argv=None):
         if args.plan:
             print(f'{path}:')
             for i,s in enumerate(stage_names,1):print(f'  {i}. {s}')
-            print(f'  border={args.border}px, preferred_gap={args.gap}px (minimum 3px), max_trim={args.max_trim}px, grid={args.grid or "auto"}')
+            if step == 'cleanup':
+                print('  remove shallow pale fringe and nearby specks from existing transparency')
+            else:
+                print(f'  border={args.border}px, preferred_gap={args.gap}px (minimum 3px), max_trim={args.max_trim}px, grid={args.grid or "auto"}')
             if anchors:
                 print(f'  guided centers: {len(anchors)}')
             print(f'  output: {output}')

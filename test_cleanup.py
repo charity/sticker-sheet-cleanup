@@ -166,6 +166,45 @@ class CleanupTests(unittest.TestCase):
                 output.unlink()
         self.assertEqual(source.read_bytes(), saved)
 
+    def test_cleanup_only_removes_exterior_fringe(self):
+        original = self.root / 'fringe.png'
+        image = Image.new('RGBA', (240, 120))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((20, 25, 110, 100), fill='#101b37')
+        draw.rectangle((35, 43, 95, 83), fill=IVORY)
+        draw.rectangle((55, 60, 75, 67), fill='#ffffff')
+        draw.rectangle((32, 57, 32, 63), fill=(0, 0, 0, 0))
+        draw.rectangle((33, 57, 34, 63), fill='white')
+        draw.rectangle((146, 27, 221, 89), fill='white')
+        draw.rectangle((151, 32, 216, 84), fill='#233654')
+        expected = np.array(image)
+        draw.rectangle((28, 22, 47, 24), fill=(230, 230, 235, 220))
+        draw.rectangle((84, 19, 88, 20), fill='white')
+        image.save(original)
+        saved = original.read_bytes()
+        result = self.cli('--cleanup', '--copy', '--debug', original)
+        self.assertEqual(result.stdout, 'OK fringe.png\n')
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(original.read_bytes(), saved)
+        output = original.with_name('fringe-clean.png')
+        with Image.open(output) as cleaned:
+            np.testing.assert_array_equal(np.asarray(cleaned), expected)
+        report = json.loads(original.with_name('fringe-report.json').read_text())
+        self.assertEqual(report['stages'][0]['details']['white_fringe_pixels_removed'], 70)
+        self.cli('--step', 'cleanup', '--copy', output)
+        with Image.open(output.with_name('fringe-clean-clean.png')) as repeated:
+            np.testing.assert_array_equal(np.asarray(repeated), expected)
+
+    def test_cleanup_requires_transparency(self):
+        original = self.root / 'opaque.png'
+        Image.new('RGB', (40, 40), 'white').save(original)
+        before = original.read_bytes()
+        result = self.cli('--cleanup', original, ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('needs a transparent PNG', result.stderr)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertFalse((self.root / '.originals').exists())
+
     def test_preserves_detached_alpha_artwork(self):
         original = self.root / 'detached.png'
         self.draw_sheet(original)

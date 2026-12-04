@@ -7,3 +7,5 @@
 - Preserve original bytes and the numbered `.originals/<stem>-orig[.N].png` convention. Maintain `--copy`, `--revert`, `--plan`, `--verbose`, and individual processing steps.
 - Run on macOS with all third-party dependencies declared.
 - Validate the release on copies of the supplied real sheets. Checkpoint each image, verify geometry and alpha, and review before/after artwork visually.
+
+- Offer an opt-in `--cleanup` pass for shallow pale residue on transparent PNGs. Keep existing sticker positions, coherent rims, and the RGBA values of retained pixels.

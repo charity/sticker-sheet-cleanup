@@ -45,3 +45,9 @@ Both processing modes detected the same 29 old rims. In `--strip-only` the sourc
 Build 029 rc3 passed 91 of 98 cases automatically and all 98 with the existing guides. All seven CLI tests passed. The six Poe sheets include the reported failures and context images. They needed zero guides, kept their expected counts of 7, 4, 5, 5, 5, and 5, and had zero protected opaque interior pixels omitted. All six were pixel-identical after a second cleanup. The local comparison is in `regression-runs/poe-rc3-spot/comparison.jpg`.
 
 The attached “about suffering” sheet was already split. Its uncut `.originals` backup reproduced the 644-pixel separation flag in rc2 and supplied the regression input. The failed sheets already contained distinct sticker silhouettes. In rc2, fringe around the rim defeated the initial border check and the later splitter treated high-contrast sections inside art as separate stickers. Rc3 checks the artwork-facing side of those rims before attempting a split.
+
+## Build 029 release candidate 4
+
+The standalone `--cleanup` pass removed 7,001 pixels of thin exterior residue from `donne by their evals 5.png`. It kept all five stickers in place on the 1736 × 992 canvas. Every retained pixel matched its original RGBA value and a second pass produced a pixel-identical PNG. The visual comparison is in `regression-runs/donne-cleanup/before-after.jpg`.
+
+Nine CLI integration tests passed, including preservation of interior white and ivory, an enclosed transparent detail, a coherent white rim, and refusal on an opaque PNG. The existing 98-case full-cleanup suite also passed with its established guides.

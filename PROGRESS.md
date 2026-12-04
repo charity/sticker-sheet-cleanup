@@ -25,3 +25,8 @@
 - Ran the expanded 92-case suite. 84 passed automatically and 92 passed with the existing guides for older cases. All six new sheets passed automatically. Packaged build 029 rc2 and saved the six rebuilt sheets separately.
 - Reproduced false splits on the Poe samples. Used the uncut backup of “about suffering” because the supplied copy already had a cut. Certified independently bordered artwork before attempting to split it. Verified six correct counts, zero protected interior pixels omitted, and six pixel-identical reruns.
 - Simplified routine stdout to `OK filename` and consolidated larger changes into one review note on stderr. Changes under 150 flagged pixels appear with `--verbose` and in debug counts. Checked both modes across the expanded 98-case suite.
+
+## 2026-12-04
+
+- Added the standalone `--cleanup` pass for pale fringe on transparent PNGs. Tests cover existing rims, interior white and ivory, enclosed alpha details, detached specks, and opaque-input refusal.
+- Reviewed the cleaned Donne sheet at the full composition and close-crop scales. Verified 7,001 exterior pixels removed, five stickers, unchanged canvas and retained RGBA, and a pixel-identical second pass. Nine CLI tests and the 98-case full regression run passed.
