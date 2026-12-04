@@ -24,3 +24,18 @@ All 84 results in the guided run were reviewed against the inputs at contact-she
 | `meats agreeable 7 3.png`, `meats alert fired 8(1).png` | The sources already have detached or missing sections. Bridges preserve remaining pieces and remain visible in places. |
 
 Per-case checkpoints are in `regression-results/`. The local `regression-runs/rc1-guided/review/` directory contains the before/after sheets. Unflattened sources or authoritative artwork masks would let the remaining ambiguous pale edges be checked pixel by pixel.
+
+## Build 029 release candidate 2
+
+The six Puzzle inputs added on December 3 extend the suite to 92 cases. Build 029 rc2 passed 84 automatically and 92 with the existing guides for older cases. The six new cases needed no guides and all passed a second full cleanup with pixel-identical results. All six CLI integration tests passed.
+
+| Input | Stickers | Existing white borders removed |
+| --- | ---: | ---: |
+| `puzzle aws hour always 5.png` | 5 | 1 |
+| `puzzle one day console 5.png` | 5 | 5 |
+| `puzzle one day console 5 2.png` | 5 | 5 |
+| `puzzle reinvent managed 5.png` | 6 | 6 |
+| `puzzle reinvent new sku 5.png` | 6 | 6 |
+| `puzzle snarkitect 5 2.png` | 6 | 6 |
+
+Both processing modes detected the same 29 old rims. In `--strip-only` the source dimensions and RGBA of retained pixels were verified. Full cleanup rebuilt a 5 px pure-white rim on all 33 stickers. The original, stripped and rebuilt outputs were compared visually on a dark background. The local comparison is in `regression-runs/rc2-puzzles-final/strip-and-rebuild.jpg`. Older visual exceptions remain recorded above.

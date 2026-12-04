@@ -1255,7 +1255,7 @@ STAGES = ('background', 'strip', 'border', 'separate')
 
 def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None):
     log = verbose or (lambda message: None)
-    from silhouette import object_mask, strip_white_rim
+    from silhouette import find_silhouettes, object_mask, strip_owner_rims
 
     rgba = np.array(image.convert('RGBA'))
     mask = rgba[..., 3] > 0
@@ -1272,22 +1272,33 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
         raise ValueError('No visible artwork remains. Check the background removal output.')
     if step == 'strip':
         log(f'Strip: removing old perimeter material (maximum {max_trim}px)')
-        labels, _ = label_components(mask)
-        keep = np.zeros_like(mask)
+        if max_trim == 0:
+            return Image.fromarray(rgba), {'stage': 'strip', 'max_trim_px': 0,
+                                           'removed_white_borders': [], 'removed_detached_rings': 0}
+        try:
+            silhouette, _, _ = find_silhouettes(rgba, grid)
+        except ValueError:
+            # A single large sticker may fill the canvas and still have
+            # enough of its exterior visible for strip-only to work.
+            silhouette = rgba[..., 3] >= 96
+        owners, _ = label_components(silhouette)
+        rims, replaced = strip_owner_rims(rgba, owners, max_trim)
+        vicinity = ndi.binary_dilation(rims, STRUCTURE, iterations=2)
+        fringe = vicinity & (rgba[..., 3] < 96)
+        labels, _ = label_components(rgba[..., 3] >= 96)
         removed_rings = 0
         for index, box in enumerate(ndi.find_objects(labels), 1):
             piece = labels[box] == index
             envelope = ndi.binary_fill_holes(piece)
             thickness = ndi.distance_transform_edt(np.pad(piece, 1)).max()
-            if max_trim and thickness <= min(3, max_trim) and piece.sum() < envelope.sum() * .18:
+            if thickness <= min(3, max_trim) and piece.sum() < envelope.sum() * .18:
+                rims[box] |= piece
                 removed_rings += 1
-                continue
-            keep[box] |= strip_white_rim(rgba[box][..., :3], piece, max_trim)
-        if not keep.any():
+        if not (mask & ~rims & ~fringe).any():
             raise ValueError('Stripping would remove all visible artwork')
-        rgba[~keep] = 0
+        rgba[rims | fringe] = 0
         return Image.fromarray(rgba), {'stage': 'strip', 'removed_detached_rings': removed_rings,
-                                       'max_trim_px': max_trim}
+                                       'removed_white_borders': replaced, 'max_trim_px': max_trim}
     if step == 'border':
         log(f'Border: adding {border}px pure-white die-cut outlines')
         if border == 0:

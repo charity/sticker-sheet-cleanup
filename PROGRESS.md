@@ -17,3 +17,9 @@
 - Started fresh baseline, automatic build 029, and guided build 029 runs. The updated run manifests record source and regression metadata hashes.
 - Completed the final 86-case build 029 rc1 sweeps and the build 027 recheck. Build 027 passed 40 geometry cases. Build 029 rc1 passed 78 automatically and 86 with nine guided cases. The 84 sticker outputs each had an exact 7:4 canvas, a 5 px white rim, and at least 5 transparent pixels of clearance. Both screenshot checks and all source-copy hash checks passed.
 - Reviewed before/after contact sheets for all 84 sticker outputs. The remaining visual issues are recorded in `REGRESSION.md`. The candidate is packaged on `build-029-candidate`. Visual sign-off is pending.
+
+## 2026-12-03
+
+- Reproduced the doubled rims and `--strip-only` misses on six new Puzzle sheets. Switched detection from the outer alpha boundary to the artwork-facing side of each old white rim, shared the detector with strip-only mode, and kept independently bordered components intact on subsequent runs.
+- Verified 29 old rims removed across the six source sheets. A fresh 5 px white rim was built around all 33 stickers. All six cleaned files were pixel-identical after a second cleanup. Reviewed the original, stripped and rebuilt versions side by side. Source hashes still match the supplied originals.
+- Ran the expanded 92-case suite. 84 passed automatically and 92 passed with the existing guides for older cases. All six new sheets passed automatically. Packaged build 029 rc2 and saved the six rebuilt sheets separately.

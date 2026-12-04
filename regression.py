@@ -71,7 +71,7 @@ def measure(output, expected):
                 transparent=bool((a[..., 3] == 0).any()), nonwhite_rim=nonwhite_rim)
 
 
-def run_one(path, expected, run_dir, timeout, cli, anchors=None):
+def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=None):
     folder = run_dir / path.stem
     folder.mkdir(exist_ok=True)
     copied = folder / 'input.png'
@@ -96,7 +96,7 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None):
                 details = next((stage['details'] for stage in stages if stage['stage'] == 'normalize'), {})
                 keys = ('background', 'segmentation', 'bridged_fragments', 'bridge_pixels',
                         'source_deep_pixels_omitted', 'source_deep_pale_pixels_omitted',
-                        'retained_artwork_rgba_preserved', 'warning')
+                        'retained_artwork_rgba_preserved', 'replaced_white_borders', 'warning')
                 row['details'] = {key: details[key] for key in keys if key in details}
     except subprocess.TimeoutExpired:
         row['error'] = f'timed out after {timeout}s'
@@ -114,6 +114,28 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None):
         row['geometry_pass'] = (
             row['input_preserved'] and row.get('returncode') == 1 and not output.exists()
         )
+    if expected_rims is not None:
+        row['expected_replaced_white_borders'] = expected_rims
+        replacements = row.get('details', {}).get('replaced_white_borders', [])
+        row['rim_replacement_pass'] = (
+            len(replacements) == expected_rims and row.get('nonwhite_rim', {}).get(5) == 0
+        )
+        if row['rim_replacement_pass']:
+            repeated = folder / 'repeat.png'
+            repeated_output = folder / 'repeat-clean.png'
+            repeated_output.unlink(missing_ok=True)
+            shutil.copy2(output, repeated)
+            try:
+                repeat = subprocess.run([sys.executable, '-B', str(cli), '--copy', str(repeated)],
+                                        capture_output=True, text=True, timeout=timeout)
+                if repeat.returncode == 0:
+                    with Image.open(output) as first, Image.open(repeated_output) as second:
+                        row['repeat_pixel_match'] = bool(np.array_equal(np.asarray(first), np.asarray(second)))
+                else:
+                    row['repeat_error'] = repeat.stderr
+            except subprocess.TimeoutExpired:
+                row['repeat_error'] = f'timed out after {timeout}s'
+            row['rim_replacement_pass'] &= row.get('repeat_pixel_match', False)
     return row
 
 
@@ -121,6 +143,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inputs', type=Path, default=ROOT / 'regression-inputs')
     parser.add_argument('--manifest', type=Path, default=ROOT / 'regression-manifest.json')
+    parser.add_argument('--expected-rims', type=Path, default=ROOT / 'regression-expected-rims.json',
+                        help='Expected numbers of replaced borders for annotated cases')
     parser.add_argument('--cli', type=Path, default=ROOT / 'sheet_cleanup.py')
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--batch', type=int, default=12)
@@ -151,6 +175,10 @@ def main():
     missing = [path.name for path in paths if path.name not in manifest]
     if missing:
         parser.error(f'Missing expected counts for: {missing}')
+    expected_rims = json.loads(args.expected_rims.read_text()) if args.expected_rims.exists() else {}
+    if any(not isinstance(count, int) or not 0 <= count <= manifest.get(case, -1)
+           for case, count in expected_rims.items()):
+        parser.error('Expected border counts must be between zero and the expected sticker count')
     guides = json.loads(args.guides.read_text()) if args.guides else {}
     if any(len(points) != manifest.get(case) for case, points in guides.items()):
         parser.error('Each guided case must have one mark per expected sticker')
@@ -162,6 +190,7 @@ def main():
     sources = sorted(args.cli.resolve().parent.glob('*.py'))
     current = {'cli_sha256': {source.name: sha256(source) for source in sources},
                'manifest_sha256': sha256(args.manifest),
+               'expected_rims': expected_rims,
                'guides_sha256': sha256(args.guides) if args.guides else None,
                'guided_only': args.guided_only, 'inputs': str(args.inputs.resolve())}
     if signature.exists() and json.loads(signature.read_text()) != current:
@@ -175,7 +204,8 @@ def main():
         if not checkpoint.exists():
             parser.error('No results to check')
         records = [json.loads(line) for line in checkpoint.read_text().splitlines()]
-        failures = [row for row in records if not row.get('geometry_pass')]
+        failures = [row for row in records
+                    if not row.get('geometry_pass') or not row.get('rim_replacement_pass', True)]
         print(f'{len(records) - len(failures)}/{len(paths)} passed, {len(remaining)} pending, '
               f'{len(failures)} failed')
         return int(bool(remaining or failures))
@@ -183,7 +213,7 @@ def main():
     with checkpoint.open('a') as log, ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = {
             pool.submit(run_one, path, manifest[path.name], args.run, args.timeout,
-                        args.cli.resolve(), guides.get(path.name)): path
+                        args.cli.resolve(), guides.get(path.name), expected_rims.get(path.name)): path
             for path in todo
         }
         for future in as_completed(futures):

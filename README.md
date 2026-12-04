@@ -22,15 +22,15 @@ python3 -m venv .venv
 
 - `--copy` writes `sheet-clean.png`. An existing copy is kept.
 - An in-place run saves the exact source bytes under `.originals/sheet-orig.png`. Later generations use `sheet-orig.2.png`, `sheet-orig.3.png`, and so on. `--revert` restores the newest generation. `--revert --plan` lists the backup that would be restored.
-- Full cleanup defaults to a 5 px white border and a 5 px preferred gutter. Use `--border 4` for a 4 px border or `--gap 3` for a 3 px gutter.
-- `--step background`, `--step strip`, `--step border`, and `--step separate` process one stage and keep the source dimensions. Their `--*-only` aliases also work.
+- Full cleanup detects and strips old white borders per sticker before rebuilding a single 5 px white border. The preferred gutter is 5 px. Use `--border 4` for a 4 px border or `--gap 3` for a 3 px gutter.
+- `--step background`, `--step strip`, `--step border`, and `--step separate` process one stage and keep the source dimensions. Their `--*-only` aliases also work. Use `--strip-only` to remove detected rims without adding a new border.
 - When touching stickers form a known regular grid, use `--grid 4x2` or the appropriate column and row count.
 - For ambiguous or uneven layouts, use `--anchors '[[0.2,0.25],[0.75,0.25],[0.45,0.7]]'` with one `[x,y]` coordinate inside each sticker, measured from the upper left as fractions of the canvas dimensions.
 - Inspect any `POSSIBLE ARTWORK DAMAGE` warnings and the PNG on a contrasting background. Cuts and bridges can alter printed edges. Baked pixels with the same color as the artwork can be ambiguous, and artwork already absent from the source cannot be recovered.
 
 ## Regression testing
 
-Extract the supplied fixture archive next to this file so its PNGs are inside `regression-inputs/`. The corpus contains 84 sticker sheets and two screenshots. Each expected count comes from source review.
+Extract the supplied fixture archive next to this file so its PNGs are inside `regression-inputs/`. The original fixture archive contains 84 sticker sheets and two screenshots. The six Puzzle sheets extend that set to 92 cases when placed in the same folder. Each expected count comes from source review.
 
 ```bash
 .venv/bin/python -m unittest -v test_cleanup
@@ -42,4 +42,4 @@ Extract the supplied fixture archive next to this file so its PNGs are inside `r
 .venv/bin/python regression.py --run regression-runs/guided --compare
 ```
 
-Repeat each batch command with the same run directory until all 86 results are recorded in `results.jsonl`. Each case uses a copy. The runner saves its result before advancing and leaves per-case debug reports. The comparison command makes contact sheets for visual review. The fixture PNGs and rendered results are Git-ignored.
+Repeat each batch command with the same run directory until all available inputs are recorded in `results.jsonl`. Each case uses a copy. The runner saves its result before advancing and leaves per-case debug reports. The comparison command makes contact sheets for visual review. The fixture PNGs and rendered results are Git-ignored.

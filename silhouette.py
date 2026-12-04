@@ -160,17 +160,44 @@ def strip_white_rim(rgb, mask, width):
     if width == 0:
         return mask
     white = (rgb.min(axis=2) >= 240) & (np.ptp(rgb, axis=2) <= 9)
-    boundary = mask & ~ndi.binary_erosion(mask, EIGHT)
-    maximum = mask & ~ndi.binary_erosion(mask, EIGHT, iterations=width)
-    # Remove a region only when the light band actually runs along most of
-    # the perimeter. An isolated white illustration that reaches the edge stays.
-    if np.count_nonzero(white & boundary) < .48 * np.count_nonzero(boundary):
-        return mask
-    rim = ndi.binary_propagation(boundary & white, structure=EIGHT, mask=maximum & white)
-    core = mask & ~rim
-    if core.sum() < .83 * mask.sum() or ndi.label(core, EIGHT)[1] != 1:
-        return mask
-    return core
+    # Inspect the white band from the artwork outward. Exterior antialiasing
+    # and colored fringe can hide an otherwise continuous old rim when
+    # measured only at the outer alpha boundary.
+    artwork = mask & ~white
+    envelope = ndi.binary_fill_holes(mask)
+    for opening in (0, 1):
+        body = (ndi.binary_opening(artwork, EIGHT) if opening else artwork)
+        labels, count = ndi.label(body, EIGHT)
+        if count == 0:
+            continue
+        areas = np.bincount(labels.ravel())
+        dominant = areas[1:].argmax() + 1
+        body = ndi.binary_fill_holes(labels == dominant)
+        core = body & mask
+        removed = mask & ~core
+        if not removed.any() or core.sum() < .60 * mask.sum():
+            continue
+        if np.count_nonzero(removed & white) < .68 * removed.sum():
+            continue
+
+        padded = np.pad(body, 1)
+        collar = ndi.binary_dilation(padded, EIGHT) & ~padded
+        if np.count_nonzero(collar[1:-1, 1:-1] & mask & white) < .80 * collar.sum():
+            continue
+
+        # A junction between two old rims can be deep in the combined alpha.
+        # Limit the trim from both sides while always retaining enclosed art.
+        inner = ndi.binary_erosion(envelope, EIGHT, iterations=width)
+        near_body = ndi.binary_dilation(body, EIGHT, iterations=width)
+        over_width = removed & ~near_body
+        if (over_width & inner).any() or np.count_nonzero(over_width & white) > .02 * removed.sum():
+            continue
+        if ndi.label(core, EIGHT)[1] == 1:
+            return core
+
+    # Some source borders are partial or painted into only one side of the
+    # silhouette. Without a coherent exterior rim, retain the artwork.
+    return mask
 
 
 def object_mask(rgba, allow_grid=True):
@@ -281,7 +308,22 @@ def artwork_seeds(rgba, foreground, minimum):
     return results
 
 
-def find_silhouettes(rgba, grid=None, max_trim=24):
+def has_complete_white_rims(rgba, labels, ids):
+    """Recognize already separated stickers with a finished die-cut rim."""
+    if len(ids) < 2:
+        return False
+    boxes = ndi.find_objects(labels)
+    for index in ids:
+        box = boxes[index - 1]
+        piece = labels[box] == index
+        outer = ndi.binary_fill_holes(piece)
+        rim = piece & ~ndi.binary_erosion(outer, EIGHT, iterations=4)
+        if not np.all(rgba[box][rim] == 255):
+            return False
+    return True
+
+
+def find_silhouettes(rgba, grid=None):
     mask, background = object_mask(rgba)
     floor = max(36, round(mask.size * .006))
     labels, ids = components(mask, floor)
@@ -298,10 +340,11 @@ def find_silhouettes(rgba, grid=None, max_trim=24):
     baseline_count = len(main_ids)
     expected = grid[0] * grid[1] if grid else None
     warnings = []
-    split_done = False
+    split_done = (expected is None and background == 'source_alpha'
+                  and has_complete_white_rims(rgba, labels, main_ids))
     minimum = max(36, round(mask.size * .019))
     irregular = sizes[main_ids].max() > median * 1.45 or sizes[main_ids].min() < median * .43
-    if baseline_count < 4 or irregular or len(ids) > baseline_count or expected:
+    if not split_done and (baseline_count < 4 or irregular or len(ids) > baseline_count or expected):
         options = artwork_seeds(rgba, mask, minimum)
         n_votes = [int(seeds.max()) for seeds, _ in options]
         options.sort(key=lambda item: (n_votes.count(int(item[0].max())), item[1]), reverse=True)
@@ -375,8 +418,7 @@ def find_silhouettes(rgba, grid=None, max_trim=24):
         piece = labels[box] == i
         if background != 'source_alpha':
             piece = ndi.binary_fill_holes(piece)
-        trimmed = strip_white_rim(rgba[box][..., :3], piece, min(max_trim, 10))
-        core[box] |= trimmed & (rgba[box][..., 3] > 0)
+        core[box] |= piece & (rgba[box][..., 3] > 0)
     return core, {'background': background, 'sticker_count': count,
                   'warnings': warnings, 'segmentation': 'silhouette_components'}, mask
 
@@ -540,9 +582,31 @@ def fill_checker_gaps(rgba, owners):
         owners[region][restored] = index
 
 
+def strip_owner_rims(rgba, owners, width):
+    """Find existing die-cut material separately for each sticker."""
+    replaced = []
+    rim_pixels = np.zeros(owners.shape, dtype=bool)
+    if width:
+        for index, box in enumerate(ndi.find_objects(owners), 1):
+            if box is None:
+                continue
+            local = owners[box]
+            labels, _ = ndi.label(local == index, EIGHT)
+            removed = 0
+            for component, region in enumerate(ndi.find_objects(labels), 1):
+                original = labels[region] == component
+                core = strip_white_rim(rgba[box][region][..., :3], original, width)
+                rim = original & ~core
+                rim_pixels[box][region] |= rim
+                removed += int(rim.sum())
+            if removed:
+                replaced.append({'source_label': index, 'removed_pixels': removed})
+    return rim_pixels, replaced
+
+
 def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
     if anchors is None:
-        core, details, mask = find_silhouettes(rgba, grid, max_trim)
+        core, details, mask = find_silhouettes(rgba, grid)
         owners, _ = ndi.label(core, EIGHT)
     else:
         mask, background = object_mask(rgba)
@@ -570,9 +634,12 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
             details['warnings'].append(
                 f'POSSIBLE ARTWORK DAMAGE: trimmed {deleted} near-black and neutral pixels shared across guides'
             )
+    rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim)
+    owners[rim_pixels] = 0
+    details['replaced_white_borders'] = replaced
     if details['background'] == 'source_alpha':
         deep = ndi.binary_erosion(rgba[..., 3] >= 192, EIGHT, iterations=7)
-        removed = deep & (owners == 0)
+        removed = deep & (owners == 0) & ~rim_pixels
         loss = int(removed.sum())
         details['source_deep_pixels_omitted'] = loss
         rgb = rgba[..., :3]

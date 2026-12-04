@@ -8,6 +8,7 @@ import unittest
 
 import numpy as np
 from PIL import Image, ImageDraw
+from scipy import ndimage as ndi
 
 from regression import measure
 
@@ -111,6 +112,51 @@ class CleanupTests(unittest.TestCase):
         result = self.cli('--anchors', anchors, '--copy', original)
         self.assertIn('POSSIBLE ARTWORK DAMAGE', result.stdout)
         self.geometry(self.root / 'touching-clean.png', 3)
+
+    def test_replaces_thick_and_thin_rims_independently(self):
+        source = self.root / 'mixed.png'
+        size = (352, 616)
+        original = np.zeros((*size, 4), dtype=np.uint8)
+        bare = np.zeros_like(original)
+        structure = np.ones((3, 3), bool)
+        final_white = 0
+        for y, x, width in ((42, 35, 12), (42, 265, 0), (195, 142, 1)):
+            sticker = np.zeros(size, bool)
+            sticker[y:y + 110, x:x + 154] = True
+            if width:
+                rim = ndi.binary_dilation(sticker, structure, iterations=width)
+                original[rim] = 255
+                if width > 1:
+                    fringe = ndi.binary_dilation(rim, structure) & ~rim
+                    original[fringe] = (225, 225, 225, 120)
+            bare[sticker] = (32, 91, 190, 255)
+            bare[y:y + 10, x + 32:x + 60] = IVORY
+            bare[y + 20:y + 31, x + 38:x + 60] = 255
+            original[sticker] = bare[sticker]
+            final_white += int((ndi.binary_dilation(sticker, structure, iterations=5) & ~sticker).sum())
+        final_white += int(np.all(bare == 255, axis=2).sum())
+        Image.fromarray(original).save(source)
+        output = source.with_name('mixed-clean.png')
+        saved = source.read_bytes()
+
+        self.cli('--strip-only', '--copy', source)
+        with Image.open(output) as stripped:
+            np.testing.assert_array_equal(np.asarray(stripped), bare)
+        output.unlink()
+
+        anchors = json.dumps([[.18, .25], [.55, .25], [.34, .72]])
+        for mode in ((), ('--anchors', anchors)):
+            with self.subTest(mode=mode):
+                self.cli('--copy', '--debug', *mode, source)
+                self.geometry(output, 3)
+                with Image.open(output) as cleaned:
+                    pixels = np.asarray(cleaned)
+                    self.assertEqual(int(np.all(pixels == 255, axis=2).sum()), final_white)
+                    self.assertEqual(int(np.all(pixels == IVORY, axis=2).sum()), 3 * 10 * 28)
+                report = json.loads(source.with_name('mixed-report.json').read_text())
+                self.assertEqual(len(report['stages'][-1]['details']['replaced_white_borders']), 2)
+                output.unlink()
+        self.assertEqual(source.read_bytes(), saved)
 
     def test_preserves_detached_alpha_artwork(self):
         original = self.root / 'detached.png'
