@@ -195,6 +195,21 @@ def strip_white_rim(rgb, mask, width):
         if ndi.label(core, EIGHT)[1] == 1:
             return core
 
+    # A dark or colored exterior line can be a second large component after
+    # white is removed. A closed white band can still prove which side is art.
+    white_labels, _ = ndi.label(mask & white, EIGHT)
+    sizes = np.bincount(white_labels.ravel())
+    if len(sizes) > 1:
+        rim = white_labels == (sizes[1:].argmax() + 1)
+        enclosed = ndi.binary_fill_holes(rim, EIGHT)
+        core = (enclosed & ~rim) & mask
+        if core.sum() >= .60 * mask.sum() and ndi.label(core, EIGHT)[1] == 1:
+            from_core = ndi.distance_transform_cdt(~core, metric='chessboard')
+            from_white = ndi.distance_transform_cdt(~enclosed, metric='chessboard')
+            if (from_core[mask & ~core].max() <= width and
+                    from_white[mask].max() <= min(5, width)):
+                return core
+
     # Some source borders are partial or painted into only one side of the
     # silhouette. Without a coherent exterior rim, retain the artwork.
     return mask

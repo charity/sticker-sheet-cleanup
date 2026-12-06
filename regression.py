@@ -51,7 +51,7 @@ def measure(output, expected):
     labels, count = ndi.label(mask, STRUCTURE)
     sizes = np.bincount(labels.ravel())
     minimum_gap = None
-    nonwhite_rim = {border: 0 for border in (4, 5)}
+    nonwhite_rim = {border: 0 for border in (3, 4, 5)}
     unbounded = 6
     for label, region in enumerate(ndi.find_objects(labels), 1):
         expanded = tuple(slice(max(0, s.start - unbounded), min(n, s.stop + unbounded))
@@ -64,7 +64,7 @@ def measure(output, expected):
         for border in nonwhite_rim:
             envelope = ndi.binary_fill_holes(piece)
             rim = piece & ~ndi.binary_erosion(envelope, STRUCTURE, iterations=border)
-            nonwhite_rim[border] += int((rim & ~np.all(a[expanded] == 255, axis=2)).sum())
+            nonwhite_rim[border] += int((rim & ~np.all(a[expanded][..., :3] == 255, axis=2)).sum())
     return dict(count=count, substantial=int(np.count_nonzero(sizes[1:] >= 300)),
                 area=int(mask.sum()), exact_count=count == expected, gap=minimum_gap,
                 width=w, height=h, canvas_ok=w * 4 == h * 7,
@@ -96,7 +96,7 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=N
                 details = next((stage['details'] for stage in stages if stage['stage'] == 'normalize'), {})
                 keys = ('background', 'segmentation', 'bridged_fragments', 'bridge_pixels',
                         'source_deep_pixels_omitted', 'source_deep_pale_pixels_omitted',
-                        'retained_artwork_rgba_preserved', 'replaced_white_borders',
+                        'retained_artwork_rgba_preserved', 'replaced_white_borders', 'border_actions',
                         'separation_pixels', 'review_note', 'guided_trim_pixels')
                 row['details'] = {key: details[key] for key in keys if key in details}
     except subprocess.TimeoutExpired:
@@ -105,11 +105,15 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=N
         row['error'] = str(exc)
     row['seconds'] = round(time.monotonic() - started, 2)
     row['input_preserved'] = sha256(copied) == before
+    border_actions = row.get('details', {}).get('border_actions', [])
+    # Retained thin rims can be three pixels through portions of the contour.
+    # Fully redrawn sheets should still have a four-pixel outer white shell.
+    shell_depth = 3 if any(entry['action'] in ('keep', 'polish') for entry in border_actions) else 4
     row['geometry_pass'] = (
         row.get('returncode') == 0 and row['input_preserved'] and row.get('exact_count')
         and row.get('canvas_ok') and row.get('transparent')
         and (row.get('gap') is None or row['gap'] >= 3)
-        and row['nonwhite_rim'][4] == 0
+        and row['nonwhite_rim'][shell_depth] == 0
     )
     if expected == 0:
         row['geometry_pass'] = (
@@ -119,7 +123,7 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=N
         row['expected_replaced_white_borders'] = expected_rims
         replacements = row.get('details', {}).get('replaced_white_borders', [])
         row['rim_replacement_pass'] = (
-            len(replacements) == expected_rims and row.get('nonwhite_rim', {}).get(5) == 0
+            len(replacements) == expected_rims and row['geometry_pass']
         )
         if row['rim_replacement_pass']:
             repeated = folder / 'repeat.png'

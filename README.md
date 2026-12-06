@@ -1,6 +1,6 @@
 # Sticker Sheet Cleanup
 
-Sticker Sheet Cleanup is a Python CLI for preparing sticker-sheet PNGs. Full cleanup removes the inferred background, rebuilds a pure-white die-cut border, and outputs a 7:4 RGBA PNG. It moves whole stickers when necessary to make transparent gutters. Artwork pixels retained in the masks keep their original RGB and alpha values.
+Sticker Sheet Cleanup is a Python CLI for preparing sticker-sheet PNGs. Full cleanup removes the inferred background, checks the die-cut borders, and outputs a 7:4 RGBA PNG. It moves whole stickers when necessary to make transparent gutters. Artwork pixels retained in the masks keep their original RGB and alpha values.
 
 ## Install on macOS
 
@@ -16,13 +16,15 @@ python3 -m venv .venv
 ```bash
 .venv/bin/python sheet_cleanup.py --plan sheet.png
 .venv/bin/python sheet_cleanup.py --copy --debug --verbose sheet.png
+.venv/bin/python sheet_cleanup.py --polish --copy sheet.png
 .venv/bin/python sheet_cleanup.py sheet.png
 .venv/bin/python sheet_cleanup.py --revert sheet.png
 ```
 
 - `--copy` writes `sheet-clean.png`. An existing copy is kept.
 - An in-place run saves the exact source bytes under `.originals/sheet-orig.png`. Later generations use `sheet-orig.2.png`, `sheet-orig.3.png`, and so on. `--revert` restores the newest generation. `--revert --plan` lists the backup that would be restored.
-- Full cleanup detects and strips old white borders per sticker before rebuilding a single 5 px white border. The preferred gutter is 5 px. Use `--border 4` for a 4 px border or `--gap 3` for a 3 px gutter.
+- Full cleanup keeps smooth thin white rims, polishes ragged rims, and replaces missing, overly thick, or visibly contaminated rims with a white border. It targets a 5 px border and 5 px gutter. Use `--border 4` for a 4 px border or `--gap 3` for a 3 px gutter. An in-place run skips the write and backup when the sheet already passes and its visible pixels are identical.
+- `--polish` (or `--step polish`) smooths existing thin white rims on a transparent PNG. It keeps the canvas size and artwork positions, and reports rims that need full cleanup. The outer edge may use partially transparent white pixels. Use `--debug` to see the decision for each rim.
 - `--step background`, `--step strip`, `--step border`, and `--step separate` process one stage and keep the source dimensions. Their `--*-only` aliases also work. Use `--strip-only` to remove detected rims without adding a new border.
 - `--cleanup` (or `--step cleanup`) removes shallow pale fringe and nearby specks from an already-transparent PNG. It keeps the canvas, sticker positions, and coherent white die-cut borders. Try `python3 sheet_cleanup.py --cleanup --copy "sheet.png"` to save a separate result.
 - When touching stickers form a known regular grid, use `--grid 4x2` or the appropriate column and row count.

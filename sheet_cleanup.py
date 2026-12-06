@@ -365,8 +365,10 @@ def valid_spacing(owners, gap=5):
     return not np.any(occupied & ((minimum != owners) | (maximum != owners)))
 
 def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
-            logo_inches=.5, logo_corner='bottom-left', pieces=None):
+            logo_inches=.5, logo_corner='bottom-left', pieces=None, reuse_borders=False):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
+    from border_polish import has_finished_rim, inspect_border, smooth_edge
+
     if gap < 3:
         raise ValueError('gap must be at least 3 pixels')
     if logo_size is not None and logo_size < 8:
@@ -379,23 +381,69 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         labels, _ = label_components(core)
         pieces = [(box, labels[box] == index, None)
                   for index, box in enumerate(ndi.find_objects(labels), 1)]
+    if reuse_borders:
+        source_labels, _ = ndi.label(rgba[..., 3] > 0, STRUCTURE)
+        source_boxes = ndi.find_objects(source_labels)
+        retained_by_component = np.bincount(source_labels[core])
     items = []
     for i, (slices, local, bridge) in enumerate(pieces, 1):
         yy, xx = slices
         footprint = local if bridge is None else local | bridge
-        padded = np.pad(footprint, border)
+        # Extra room for the antialiased edge outside the nominal dilation.
+        padding = border + 2
+        padded = np.pad(footprint, padding)
         envelope = ndi.binary_fill_holes(padded)
         ring = (ndi.binary_dilation(envelope, STRUCTURE, iterations=border) & ~envelope
                 if border else np.zeros_like(padded))
         tile = np.zeros((*padded.shape, 4), np.uint8)
         tile[ring] = 255
-        interior = tile[border:border + local.shape[0], border:border + local.shape[1]]
+        interior = tile[padding:padding + local.shape[0], padding:padding + local.shape[1]]
         interior[local] = rgba[slices][local]
         if bridge is not None:
             interior[bridge] = 255
+        action, reason = 'redraw', 'sticker requires a new border'
+        polished = 0
+        offset_x = offset_y = padding
+        if reuse_borders and border and not (bridge is not None and bridge.any()):
+            ids = np.unique(source_labels[slices][local])
+            if len(ids) == 1 and ids[0] and retained_by_component[ids[0]] == local.sum():
+                source_box = source_boxes[ids[0] - 1]
+                old_tile = np.pad(rgba[source_box], ((2, 2), (2, 2), (0, 0)))
+                member = np.pad(source_labels[source_box] == ids[0], 2)
+                old_tile[~member] = 0
+                dy = yy.start - source_box[0].start + 2
+                dx = xx.start - source_box[1].start + 2
+                old_artwork = np.zeros(member.shape, dtype=bool)
+                old_artwork[dy:dy + local.shape[0], dx:dx + local.shape[1]] = local
+                action, reason = inspect_border(old_tile, old_artwork, border)
+                finished = action == 'redraw' and has_finished_rim(old_tile, border)
+                if finished:
+                    action, reason = 'keep', 'verified smooth white exterior'
+                if action == 'keep':
+                    tile, polished = (old_tile, 0) if finished else smooth_edge(old_tile, old_artwork)
+                    if polished:
+                        action, reason = 'polish', 'small irregularities in the outer white edge'
+                    ring = (tile[..., 3] > 0) & ~ndi.binary_fill_holes(old_artwork, STRUCTURE)
+                    if finished:
+                        ring &= np.all(tile[..., :3] == 255, axis=2)
+                    offset_x, offset_y = dx, dy
+        if border and action == 'redraw':
+            tile, polished = smooth_edge(tile, padded, force=True)
+            ring = (tile[..., 3] > 0) & ~envelope
+        visible_y, visible_x = np.nonzero(tile[..., 3])
+        y0, y1 = visible_y.min(), visible_y.max() + 1
+        x0, x1 = visible_x.min(), visible_x.max() + 1
+        # Keep the artwork rectangle available for exact pixel verification.
+        y0, y1 = min(y0, offset_y), max(y1, offset_y + local.shape[0])
+        x0, x1 = min(x0, offset_x), max(x1, offset_x + local.shape[1])
+        tile, ring = tile[y0:y1, x0:x1], ring[y0:y1, x0:x1]
+        offset_x, offset_y = offset_x - x0, offset_y - y0
         items.append({'tile': tile, 'source_label': i,
                       'source_box': [xx.start, yy.start, xx.stop, yy.stop],
-                      'source_mask': local, 'ring_mask': ring, 'ring_count': int(ring.sum())})
+                      'source_mask': local, 'ring_mask': ring, 'ring_count': int(ring.sum()),
+                      'artwork_offset': (offset_x, offset_y),
+                      'border_action': action if border else 'none', 'border_reason': reason,
+                      'polished_pixels': polished})
     if not items:
         raise ReviewRequired('Mask is empty.')
     # Preserve reading order despite slightly different tops of neighboring shapes.
@@ -456,8 +504,9 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                 return None
             target[mask] = tile[mask]
             owner[mask] = i
+            ax, ay = item['artwork_offset']
             placements.append({'source_box': item['source_box'], 'source_label': item['source_label'],
-                               'artwork_origin': [x + border, y + border]})
+                               'artwork_origin': [x + ax, y + ay]})
         logo_box = None
         if logo_tile is not None:
             lh, lw = logo_tile.shape[:2]
@@ -472,8 +521,8 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         return result, placements, logo_box
 
     offset_x, offset_y = (7 * k - w) // 2, (4 * k - h) // 2
-    positions = [(it['source_box'][0] - border + offset_x,
-                  it['source_box'][1] - border + offset_y) for it in items]
+    positions = [(it['source_box'][0] - it['artwork_offset'][0] + offset_x,
+                  it['source_box'][1] - it['artwork_offset'][1] + offset_y) for it in items]
     rendered = render(k, positions)
     repacked = rendered is None
     if repacked:
@@ -481,9 +530,10 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         for spread in (1.025, 1.05, 1.10, 1.20, 1.35):
             k = math.ceil(original_scale * spread) + math.ceil((border + gap) / 2)
             positions = [
-                (round(((x0 + x1) * spread - (x1 - x0)) / 2) + (7 * k - round(w * spread)) // 2 - border,
-                 round(((y0 + y1) * spread - (y1 - y0)) / 2) + (4 * k - round(h * spread)) // 2 - border)
+                (round(((x0 + x1) * spread - (x1 - x0)) / 2) + (7 * k - round(w * spread)) // 2 - ax,
+                 round(((y0 + y1) * spread - (y1 - y0)) / 2) + (4 * k - round(h * spread)) // 2 - ay)
                 for item in items for x0, y0, x1, y1 in (item['source_box'],)
+                for ax, ay in (item['artwork_offset'],)
             ]
             rendered = render(k, positions)
             if rendered is not None:
@@ -538,10 +588,17 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         target = result[y:y + th, x:x + tw]
         x0, y0, x1, y1 = item['source_box']
         mask = item['source_mask']
-        artwork_preserved &= bool(np.array_equal(target[border:border+y1-y0, border:border+x1-x0][mask],
+        ax, ay = item['artwork_offset']
+        artwork_preserved &= bool(np.array_equal(target[ay:ay+y1-y0, ax:ax+x1-x0][mask],
                                                   rgba[y0:y1, x0:x1][mask]))
-        border_white &= bool(np.all(target[item['ring_mask']] == 255))
-    if not artwork_preserved or not border_white:
+        rim_colors = target[item['ring_mask'], :3]
+        pure_white = bool(np.all(rim_colors == 255))
+        border_white &= pure_white
+        acceptable_white = ((rim_colors.min(axis=1) >= 240).all() and
+                            (np.ptp(rim_colors, axis=1) <= 9).all())
+        if not acceptable_white or (item['border_action'] == 'redraw' and not pure_white):
+            raise RuntimeError('Final layout failed border color validation.')
+    if not artwork_preserved:
         raise RuntimeError('Final layout failed artwork/border validation.')
     return result, {'layout_repacked': repacked, 'placements': placements,
                     'size': [7 * k, 4 * k], 'canvas_ratio': '7:4',
@@ -552,7 +609,10 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                     'logo_square_inches': logo_side(k) / k if logo_box else None,
                     'artwork_rgb_preserved': artwork_preserved,
                     'retained_artwork_rgba_preserved': artwork_preserved, 'border_pure_white': border_white,
-                    'white_border_pixels': sum(it['ring_count'] for it in items)}
+                    'white_border_pixels': sum(it['ring_count'] for it in items),
+                    'border_actions': [{'source_label': it['source_label'], 'action': it['border_action'],
+                                        'reason': it['border_reason'], 'polished_pixels': it['polished_pixels']}
+                                       for it in items]}
 
 def parse_measure(value, total, default=None):
     if value is None:
@@ -1251,7 +1311,7 @@ def process_file(path, output_dir=None, border=6, background='auto', preview=Fal
     return report
 
 # Public pipeline: stages can run separately or as a complete workflow.
-STAGES = ('background', 'strip', 'border', 'separate', 'cleanup')
+STAGES = ('background', 'strip', 'border', 'separate', 'cleanup', 'polish')
 
 def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None):
     log = verbose or (lambda message: None)
@@ -1259,6 +1319,12 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
 
     rgba = np.array(image.convert('RGBA'))
     mask = rgba[..., 3] > 0
+    if step == 'polish':
+        from border_polish import polish_sheet
+
+        polished, details = polish_sheet(rgba, border, gap, max_trim)
+        log(f"Polished {details['polished_pixels']:,} outer border pixels")
+        return Image.fromarray(polished), details
     if step == 'background':
         log('Background: identifying transparency/checkerboard/solid background')
         if (rgba[..., 3] < 96).mean() > .035:
@@ -1664,21 +1730,25 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
         if step == 'all':
             prepared = current
             report['stages'].append({'stage':'background','method':'protected mask segmentation'})
-            log(f'Strip: remove existing borders up to {max_trim}px inward')
-            log(f'Border: rebuild pure-white {border}px die-cut borders')
+            log(f'Border: inspect existing rims, polish ragged edges, or rebuild at {border}px')
             log(f'Separate: target {gap}px transparent clearance, minimum 3px')
             from silhouette import prepare_tiles
             rgba = np.asarray(prepared)
             core, details, pieces = prepare_tiles(rgba, grid=grid, anchors=anchors, max_trim=max_trim)
+            reuse_borders = details['background'] == 'source_alpha'
             try:
-                rendered, layout = arrange(rgba, core, border=border, gap=gap, pieces=pieces)
+                rendered, layout = arrange(rgba, core, border=border, gap=gap, pieces=pieces,
+                                           reuse_borders=reuse_borders)
             except ReviewRequired:
                 if gap == 3:
                     raise
                 log('Preferred clearance could not fit. Retrying with 3px transparent gutters')
-                rendered, layout = arrange(rgba, core, border=border, gap=3, pieces=pieces)
-            current = Image.fromarray(rendered)
+                rendered, layout = arrange(rgba, core, border=border, gap=3, pieces=pieces,
+                                           reuse_borders=reuse_borders)
             details.update(layout)
+            redrawn = {item['source_label'] for item in layout['border_actions'] if item['action'] in ('redraw', 'none')}
+            details['replaced_white_borders'] = [rim for rim in details['replaced_white_borders']
+                                                  if rim['source_label'] in redrawn]
             details['separated_components'] = ndi.label(rendered[..., 3] > 0, STRUCTURE)[1]
             if details['sticker_count'] != details['separated_components']:
                 raise RuntimeError('Final layout changed the sticker count')
@@ -1686,11 +1756,16 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
             if review:
                 details['review_note'] = review
             report['stages'].append({'stage':'normalize','details':details})
+            current = Image.fromarray(rendered)
             log(f"Verification: {details['sticker_count']} stickers, {details['separated_components']} separated components")
         else:
             current, details = run_stage(current,step,border,gap,max_trim,grid,log)
             report['stages'].append({'stage':step,'details':details})
         log('Completed '+step)
+    if steps in (['all'], ['polish']) and current.size == image.size:
+        before, after = np.asarray(image.convert('RGBA')), np.asarray(current)
+        visible = (before[..., 3] > 0) | (after[..., 3] > 0)
+        report['unchanged'] = bool(np.array_equal(before[visible], after[visible]))
     return current,report
 
 
@@ -1749,6 +1824,7 @@ def cli(argv=None):
     p.add_argument('--background-only',action='store_true',help='Alias for --step background')
     p.add_argument('--strip-only',action='store_true',help='Alias for --step strip')
     p.add_argument('--cleanup', action='store_true', help='Remove pale edge residue from transparent PNGs')
+    p.add_argument('--polish', action='store_true', help='Smooth existing thin white borders only')
     p.add_argument('--border-only',action='store_true',help='Alias for --step border')
     p.add_argument('--separate-only',action='store_true',help='Alias for --step separate')
     p.add_argument('--revert',action='store_true',help='Restore newest backup from .originals and overwrite the current image')
@@ -1763,7 +1839,7 @@ def cli(argv=None):
     p.add_argument('--debug',action='store_true',help='Write a JSON report alongside output')
     args=p.parse_args(argv)
     if args.revert:
-        if args.copy or args.debug or args.grid or args.anchors or args.step != 'all' or any((args.background_only,args.strip_only,args.border_only,args.separate_only,args.cleanup)):
+        if args.copy or args.debug or args.grid or args.anchors or args.step != 'all' or any((args.background_only,args.strip_only,args.border_only,args.separate_only,args.cleanup,args.polish)):
             p.error('--revert cannot be combined with processing-stage, --grid, --copy, or --debug options')
         if not args.images:
             p.error('--revert requires a PNG filename or directory')
@@ -1792,7 +1868,7 @@ def cli(argv=None):
                 print(f'ERROR reverting {path.name}: {type(exc).__name__}: {exc}\n  Current image: not overwritten unless restoration succeeded.\n  Next: check .originals for a valid backup.', file=sys.stderr)
         return 1 if failures else 0
     aliases=[(args.background_only,'background'),(args.strip_only,'strip'),(args.border_only,'border'),(args.separate_only,'separate'),
-             (args.cleanup,'cleanup')]
+             (args.cleanup,'cleanup'), (args.polish,'polish')]
     chosen=[name for active,name in aliases if active]
     if len(chosen)>1 or (chosen and args.step!='all'):p.error('Choose a single processing stage')
     step=chosen[0] if chosen else args.step
@@ -1832,12 +1908,14 @@ def cli(argv=None):
     for path in paths:
         backup=path.parent/'.originals'/f'{path.stem}-orig.png'
         output=path.with_name(path.stem+'-clean.png') if args.copy else path
-        stage_names=['background','strip','border','separate'] if step=='all' else [step]
+        stage_names=['background and sticker count','inspect, keep, polish, or redraw borders','separate and verify'] if step=='all' else [step]
         if args.plan:
             print(f'{path}:')
             for i,s in enumerate(stage_names,1):print(f'  {i}. {s}')
             if step == 'cleanup':
                 print('  remove shallow pale fringe and nearby specks from existing transparency')
+            elif step == 'polish':
+                print('  smooth thin white rims on transparent PNGs without moving stickers')
             else:
                 print(f'  border={args.border}px, preferred_gap={args.gap}px (minimum 3px), max_trim={args.max_trim}px, grid={args.grid or "auto"}')
             if anchors:
@@ -1860,6 +1938,16 @@ def cli(argv=None):
                 raise RuntimeError('Full cleanup must produce a 7:4 canvas')
             if step != 'all' and result.size != original.size:
                 raise RuntimeError('Individual cleanup stage changed canvas dimensions')
+            if report.get('unchanged') and not args.copy:
+                if args.debug:
+                    report.update(input=str(path), output=str(path), backup=None)
+                    (path.parent/(path.stem+'-report.json')).write_text(json.dumps(report,indent=2,default=str)+'\n')
+                for stage in report['stages']:
+                    review = stage.get('details', {}).get('review_note')
+                    if review:
+                        print(f'NOTE {path.name}: {review}', file=sys.stderr)
+                print(f'OK {path.name} — unchanged')
+                continue
             fd,tmp=tempfile.mkstemp(prefix='.sheet-cleanup-',suffix='.png',dir=path.parent)
             os.close(fd)
             try:

@@ -57,7 +57,8 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(qa['canvas_ok'], qa)
         self.assertTrue(qa['transparent'], qa)
         self.assertGreaterEqual(qa['gap'], 3)
-        self.assertEqual(qa['nonwhite_rim'][border], 0, qa)
+        # A smoothed corner can be one pixel shallower than the nominal rim.
+        self.assertEqual(qa['nonwhite_rim'][border - 1], 0, qa)
 
     def test_checkerboard_sizes_and_ivory(self):
         for pitch in (1, 3, 17, 57, 117):
@@ -87,6 +88,11 @@ class CleanupTests(unittest.TestCase):
         self.cli(original)
         backup = self.root / '.originals' / 'sticker-orig.png'
         self.assertEqual(backup.read_bytes(), source)
+        cleaned = original.read_bytes()
+        self.assertIn('unchanged', self.cli(original).stdout)
+        self.assertEqual(original.read_bytes(), cleaned)
+        self.assertFalse(backup.with_name('sticker-orig.2.png').exists())
+        original.write_bytes(source)
         self.cli(original)
         self.assertTrue(backup.with_name('sticker-orig.2.png').is_file())
         self.cli('--revert', '--plan', self.root)
@@ -159,12 +165,54 @@ class CleanupTests(unittest.TestCase):
                 self.geometry(output, 3)
                 with Image.open(output) as cleaned:
                     pixels = np.asarray(cleaned)
-                    self.assertEqual(int(np.all(pixels == 255, axis=2).sum()), final_white)
+                    white = np.all(pixels[..., :3] == 255, axis=2) & (pixels[..., 3] > 0)
+                    self.assertLess(abs(int(white.sum()) - final_white), 32)
                     self.assertEqual(int(np.all(pixels == IVORY, axis=2).sum()), 3 * 10 * 28)
                 report = json.loads(source.with_name('mixed-report.json').read_text())
                 self.assertEqual(len(report['stages'][-1]['details']['replaced_white_borders']), 2)
                 output.unlink()
         self.assertEqual(source.read_bytes(), saved)
+
+    def test_polishes_only_ragged_rims_and_redraws_an_exterior_line(self):
+        source = self.root / 'borders.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        shadow = (86, 41, 104, 255)
+        draw.rectangle((406, 41, 572, 156), fill=shadow)
+        for x in (35, 225, 415):
+            draw.rectangle((x - 5, 45, x + 148 + 5, 152), fill='white')
+            draw.rectangle((x, 50, x + 148, 147), fill='#355682')
+            draw.rectangle((x, 50, x + 148, 53), fill='#154639')
+        for x in range(52, 163, 4):
+            draw.line((x, 42, x, 46), fill='white')
+        draw.point((90, 47), fill=(0, 0, 0, 0))
+        draw.point((90, 77), fill=(0, 0, 0, 0))
+        image.save(source)
+        before = np.array(image)
+
+        self.cli('--polish', '--copy', '--debug', source)
+        polished_path = source.with_name('borders-clean.png')
+        with Image.open(polished_path) as polished:
+            actual = np.asarray(polished)
+            np.testing.assert_array_equal(actual[:, 200:], before[:, 200:])
+            np.testing.assert_array_equal(actual[50:148, 35:184], before[50:148, 35:184])
+            np.testing.assert_array_equal(actual[47, 90], [255, 255, 255, 255])
+            self.assertGreater(np.count_nonzero((actual[:45, :200, 3] > 0) &
+                                                (actual[:45, :200, 3] < 255)), 0)
+            self.assertLess(np.count_nonzero(actual[42, :, 3]), np.count_nonzero(before[42, :, 3]))
+        details = json.loads(source.with_name('borders-report.json').read_text())['stages'][-1]['details']
+        self.assertCountEqual([entry['action'] for entry in details['border_actions']],
+                              ['keep', 'polish', 'skip'])
+        polished_path.unlink()
+        self.cli('--copy', '--debug', source)
+        details = json.loads(source.with_name('borders-report.json').read_text())['stages'][-1]['details']
+        self.assertCountEqual([entry['action'] for entry in details['border_actions']],
+                              ['keep', 'polish', 'redraw'])
+        self.geometry(polished_path, 3)
+        with Image.open(polished_path) as cleaned:
+            actual = np.asarray(cleaned)
+            self.assertFalse(np.all(actual == shadow, axis=2).any())
+            np.testing.assert_array_equal(actual[50:148, 415:564], before[50:148, 415:564])
 
     def test_cleanup_only_removes_exterior_fringe(self):
         original = self.root / 'fringe.png'
