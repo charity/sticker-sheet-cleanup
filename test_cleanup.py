@@ -122,7 +122,10 @@ class CleanupTests(unittest.TestCase):
         self.geometry(self.root / 'touching-clean.png', 3)
 
     def test_review_threshold_and_overlapping_counts(self):
-        self.assertIsNone(cleanup_review({'separation_pixels': 149, 'source_deep_pixels_omitted': 146}))
+        self.assertIsNone(cleanup_review({'source_deep_pixels_omitted': 149}))
+        small_cut = cleanup_review({'separation_pixels': 107})
+        self.assertIn('(107 pixels flagged)', small_cut)
+        self.assertIn('Check the sticker count and artwork on both sides of the cut', small_cut)
         note = cleanup_review({'separation_pixels': 150, 'source_deep_pixels_omitted': 148})
         self.assertIn('(150 pixels flagged)', note)
         self.assertEqual(note.count('Inspect the result'), 1)

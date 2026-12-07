@@ -1707,11 +1707,16 @@ def cleanup_review(details, minimum_pixels=150):
     changes = []
     # These estimates can describe the same pixels. Use the largest count
     # instead of counting the separation cut and the lost pixels twice.
-    affected = max(details.get('separation_pixels', 0),
+    separation = details.get('separation_pixels', 0)
+    affected = max(separation,
                    details.get('source_deep_pixels_omitted', 0),
                    details.get('guided_trim_pixels', 0))
-    if affected >= minimum_pixels:
+    # A narrow cut through artwork can transfer a much larger area to the
+    # wrong sticker. The cut's pixel count alone cannot establish ownership.
+    if separation or affected >= minimum_pixels:
         changes.append(f'Artwork may have changed near an edge or join ({affected:,} pixels flagged)')
+    if separation:
+        changes.append('Check the sticker count and artwork on both sides of the cut')
     bridge = details.get('bridge_pixels', 0)
     if bridge >= minimum_pixels:
         changes.append(f'Cleanup added white bridges to detached pieces ({bridge:,} pixels)')
