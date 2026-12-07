@@ -159,7 +159,34 @@ def strip_white_rim(rgb, mask, width):
     """Strip a thin neutral white band contiguous with the exterior."""
     if width == 0:
         return mask
-    white = (rgb.min(axis=2) >= 240) & (np.ptp(rgb, axis=2) <= 9)
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    spread = high - low
+    white = (low >= 240) & (spread <= 9)
+    core = _strip_rim_mask(white, mask, width)
+    if core is not mask:
+        return core
+
+    # A cream cut line can have a darker keyline on its artwork-facing side.
+    # Require a coherent pale band and strong inner contrast before stripping
+    # it, so a pale sticker background alone does not count as a cut line.
+    pale = (low >= 225) & (high >= 236) & (spread <= 25)
+    # The outermost pixels can be heavily tinted by the source antialias.
+    inset = ndi.binary_erosion(mask, EIGHT)
+    first_full_layer = inset & ~ndi.binary_erosion(inset, EIGHT)
+    if not first_full_layer.any() or np.count_nonzero(first_full_layer & pale) < .85 * first_full_layer.sum():
+        return mask
+    core = _strip_rim_mask(pale, mask, width)
+    removed = mask & ~core
+    if not removed.any() or np.count_nonzero(removed & pale) < .90 * removed.sum():
+        return mask
+    inner_edge = core & ~ndi.binary_erosion(core, EIGHT)
+    contrast = (high < 155) | ((spread > 30) & (low < 200))
+    if np.count_nonzero(inner_edge & contrast) < .40 * inner_edge.sum():
+        return mask
+    return core
+
+
+def _strip_rim_mask(white, mask, width):
     # Inspect the white band from the artwork outward. Exterior antialiasing
     # and colored fringe can hide an otherwise continuous old rim when
     # measured only at the outer alpha boundary.

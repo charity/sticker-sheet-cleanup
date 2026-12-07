@@ -12,6 +12,12 @@ def antialiased_coverage(silhouette):
     return np.where(silhouette, np.maximum(alpha, 128), np.minimum(alpha, 127))
 
 
+def rim_pinholes(alpha, protected):
+    holes = ndi.binary_fill_holes(alpha > 0, NEIGHBORS) & (alpha == 0) & ~protected
+    labels, _ = ndi.label(holes, NEIGHBORS)
+    return holes & (np.bincount(labels.ravel())[labels] <= 9)
+
+
 def smooth_edge(tile, artwork, *, force=False):
     """Antialias a short-scale contour while retaining the artwork and interior holes."""
     alpha = tile[..., 3]
@@ -22,15 +28,12 @@ def smooth_edge(tile, artwork, *, force=False):
     edge &= ~ndi.binary_erosion(silhouette, NEIGHBORS, iterations=2)
     protected = ndi.binary_fill_holes(artwork, NEIGHBORS)
     exterior = edge & ~protected
-    holes = ndi.binary_fill_holes(alpha > 0, NEIGHBORS) & (alpha == 0) & ~protected
-    labels, _ = ndi.label(holes, NEIGHBORS)
-    areas = np.bincount(labels.ravel())
-    pinholes = holes & (areas[labels] <= 9)
+    pinholes = rim_pinholes(alpha, protected)
     if not force and not pinholes.any():
         canonical = antialiased_coverage(silhouette)
         if np.array_equal(alpha[exterior], canonical[exterior]):
             return tile, 0
-    coverage = ndi.gaussian_filter(silhouette.astype(np.float32), 1.15, mode='constant')
+    coverage = ndi.gaussian_filter(silhouette.astype(np.float32), 1.6, mode='constant')
     smooth_shape = np.where(exterior, coverage >= .5, silhouette)
     smoothed = antialiased_coverage(smooth_shape)
     changed = exterior & (smoothed != alpha)
@@ -47,6 +50,8 @@ def smooth_edge(tile, artwork, *, force=False):
     polished[changed] = 255
     polished[..., 3][changed] = smoothed[changed]
     polished[changed & (smoothed == 0)] = 0
+    if changed.any():
+        pinholes |= rim_pinholes(polished[..., 3], protected)
     polished[pinholes] = 255
     if ndi.label(polished[..., 3] > 0, NEIGHBORS)[1] != 1:
         return tile, 0

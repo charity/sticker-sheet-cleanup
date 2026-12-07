@@ -214,6 +214,29 @@ class CleanupTests(unittest.TestCase):
             self.assertFalse(np.all(actual == shadow, axis=2).any())
             np.testing.assert_array_equal(actual[50:148, 415:564], before[50:148, 415:564])
 
+    def test_replaces_cream_rim_and_preserves_inner_keyline(self):
+        original = self.root / 'cream.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        cream = (251, 246, 234, 255)
+        keyline = (18, 34, 29, 255)
+        draw.rectangle((37, 43, 224, 166), fill=cream)
+        draw.rectangle((46, 52, 215, 157), fill=keyline)
+        draw.rectangle((49, 55, 212, 154), fill='#169477')
+        draw.rectangle((280, 55, 459, 162), fill=cream)
+        draw.rectangle((332, 79, 413, 133), fill=keyline)
+        image.save(original)
+
+        self.cli('--copy', '--debug', original)
+        with Image.open(original.with_name('cream-clean.png')) as cleaned:
+            actual = np.array(cleaned)
+        self.geometry(original.with_name('cream-clean.png'), 2)
+        np.testing.assert_array_equal(actual[52:158, 46:216], np.array(image)[52:158, 46:216])
+        np.testing.assert_array_equal(actual[55:163, 280:460], np.array(image)[55:163, 280:460])
+        self.assertFalse(np.all(actual[:, :240] == cream, axis=2).any())
+        report = json.loads(original.with_name('cream-report.json').read_text())
+        self.assertEqual(len(report['stages'][-1]['details']['replaced_white_borders']), 1)
+
     def test_cleanup_only_removes_exterior_fringe(self):
         original = self.root / 'fringe.png'
         image = Image.new('RGBA', (240, 120))
