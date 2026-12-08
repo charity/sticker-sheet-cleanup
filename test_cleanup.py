@@ -240,6 +240,51 @@ class CleanupTests(unittest.TestCase):
         report = json.loads(original.with_name('cream-report.json').read_text())
         self.assertEqual(len(report['stages'][-1]['details']['replaced_white_borders']), 1)
 
+    def test_open_colored_ribbon_keeps_the_paper_and_artwork_inside(self):
+        original = self.root / 'open-ribbon.png'
+        paper = (250, 246, 236)
+        blue = (25, 78, 179)
+        ink = (18, 18, 18)
+        image = Image.new('RGB', (700, 400), paper)
+        draw = ImageDraw.Draw(image)
+        draw.line([(143, 300), (41, 300), (41, 48), (293, 48),
+                   (293, 300), (200, 300)], fill=blue, width=16, joint='curve')
+        draw.ellipse((105, 115, 227, 224), fill=ink)
+        draw.rectangle((376, 53, 651, 315), outline=blue, width=16)
+        image.save(original)
+
+        run = self.cli('--copy', '--debug', original)
+        self.assertIn('reconstructed some pale edges', run.stderr)
+        output = original.with_name('open-ribbon-clean.png')
+        self.geometry(output, 2)
+        with Image.open(output) as cleaned:
+            pixels = np.asarray(cleaned)
+            np.testing.assert_array_equal(pixels[95, 128], (*paper, 255))
+            np.testing.assert_array_equal(pixels[165, 165], (*ink, 255))
+        report = json.loads(original.with_name('open-ribbon-report.json').read_text())
+        self.assertEqual(report['stages'][-1]['details']['recovered_open_ribbons'], 1)
+
+    def test_redraws_rim_shared_with_a_detached_colored_ornament(self):
+        original = self.root / 'ornament.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        pink = (230, 45, 135, 255)
+        draw.rectangle((30, 34, 212, 182), fill='white')
+        draw.rectangle((40, 44, 202, 172), fill='#425894')
+        draw.rectangle((190, 24, 225, 66), fill='white')
+        draw.rectangle((208, 34, 218, 49), fill=pink)
+        draw.rectangle((266, 38, 435, 186), fill='#376687')
+        image.save(original)
+
+        self.cli('--copy', '--debug', original)
+        output = original.with_name('ornament-clean.png')
+        self.geometry(output, 2)
+        before, after = np.asarray(image), np.asarray(Image.open(output))
+        self.assertEqual(np.all(after == pink, axis=2).sum(), np.all(before == pink, axis=2).sum())
+        self.assertEqual(after[34, 80, 3], 0)
+        report = json.loads(original.with_name('ornament-report.json').read_text())
+        self.assertEqual(report['stages'][-1]['details']['bridged_fragments'], 1)
+
     def test_cleanup_only_removes_exterior_fringe(self):
         original = self.root / 'fringe.png'
         image = Image.new('RGBA', (240, 120))

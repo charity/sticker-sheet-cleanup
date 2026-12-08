@@ -1,6 +1,9 @@
 """Find sticker silhouettes while preserving per-pixel artwork."""
+from itertools import combinations
+
 import numpy as np
 from scipy import ndimage as ndi
+from skimage.morphology import skeletonize
 from skimage.segmentation import watershed
 
 EIGHT = np.ones((3, 3), dtype=bool)
@@ -165,6 +168,11 @@ def strip_white_rim(rgb, mask, width):
     core = _strip_rim_mask(white, mask, width)
     if core is not mask:
         return core
+    # An ornament can share the original paper rim without touching the
+    # main artwork. Keep substantial colored pieces as well as the body.
+    core = _strip_rim_mask(white, mask, width, ornaments=spread > 35)
+    if core is not mask:
+        return core
 
     # A cream cut line can have a darker keyline on its artwork-facing side.
     # Require a coherent pale band and strong inner contrast before stripping
@@ -186,7 +194,7 @@ def strip_white_rim(rgb, mask, width):
     return core
 
 
-def _strip_rim_mask(white, mask, width):
+def _strip_rim_mask(white, mask, width, ornaments=None):
     # Inspect the white band from the artwork outward. Exterior antialiasing
     # and colored fringe can hide an otherwise continuous old rim when
     # measured only at the outer alpha boundary.
@@ -200,6 +208,18 @@ def _strip_rim_mask(white, mask, width):
         areas = np.bincount(labels.ravel())
         dominant = areas[1:].argmax() + 1
         body = ndi.binary_fill_holes(labels == dominant)
+        if ornaments is not None:
+            sizes = np.bincount(labels[ornaments].ravel(), minlength=len(areas))
+            ids = np.flatnonzero((areas >= max(80, .002 * areas[dominant])) &
+                                 (areas <= .06 * areas[dominant]) & (sizes >= .45 * areas))
+            ids = ids[(ids != 0) & (ids != dominant)]
+            if not ids.size:
+                continue
+            nearby = ndi.distance_transform_cdt(~body, metric='chessboard') <= 2 * width
+            attached = np.unique(labels[nearby & np.isin(labels, ids)])
+            if not attached.size:
+                continue
+            body |= ndi.binary_fill_holes(np.isin(labels, attached))
         core = body & mask
         removed = mask & ~core
         if not removed.any() or core.sum() < .60 * mask.sum():
@@ -219,11 +239,13 @@ def _strip_rim_mask(white, mask, width):
         over_width = removed & ~near_body
         if (over_width & inner).any() or np.count_nonzero(over_width & white) > .02 * removed.sum():
             continue
-        if ndi.label(core, EIGHT)[1] == 1:
+        if ornaments is not None or ndi.label(core, EIGHT)[1] == 1:
             return core
 
     # A dark or colored exterior line can be a second large component after
     # white is removed. A closed white band can still prove which side is art.
+    if ornaments is not None:
+        return mask
     white_labels, _ = ndi.label(mask & white, EIGHT)
     sizes = np.bincount(white_labels.ravel())
     if len(sizes) > 1:
@@ -421,8 +443,64 @@ def has_independent_bordered_artwork(rgba, labels, ids):
     return True
 
 
+def recover_open_ribbons(mask, rgb):
+    """Recover paper and artwork inside a colored ribbon with an open end."""
+    from PIL import Image, ImageDraw
+
+    labels, ids = components(mask, max(100, round(mask.size * .015)))
+    sizes = np.bincount(labels.ravel())
+    boxes = ndi.find_objects(labels)
+    result = mask.copy()
+    recovered = 0
+    for index in ids:
+        box = boxes[index - 1]
+        local = labels[box]
+        frame = local == index
+        if frame.mean() > .45 or min(frame.shape) < 45:
+            continue
+        chromatic = frame & (np.ptp(rgb[box], axis=2) > 35)
+        if chromatic.sum() < .55 * frame.sum():
+            continue
+        strokes, _ = ndi.label(chromatic, EIGHT)
+        stroke_sizes = np.bincount(strokes.ravel())
+        longest = stroke_sizes[1:].argmax() + 1
+        if stroke_sizes[longest] < .5 * frame.sum():
+            continue
+        skeleton = skeletonize(np.ascontiguousarray(strokes == longest))
+        neighbors = ndi.convolve(skeleton.astype(np.uint8), EIGHT, mode='constant')
+        tips = np.argwhere(skeleton & (neighbors == 2))
+        if not 2 <= len(tips) <= 16:
+            continue
+        pairs = sorted((float(np.linalg.norm(a - b)), i, j)
+                       for (i, a), (j, b) in combinations(enumerate(tips), 2))
+        for length, i, j in pairs:
+            if length > .45 * min(frame.shape):
+                break
+            closure = Image.new('1', frame.shape[::-1])
+            ImageDraw.Draw(closure).line([tuple(tips[i][::-1]), tuple(tips[j][::-1])], fill=1, width=3)
+            joined = frame | np.asarray(closure)
+            filled = ndi.binary_fill_holes(joined)
+            interior = filled & ~joined
+            if interior.sum() < frame.size * .25:
+                continue
+            enclosed = np.bincount(local[filled & ~frame], minlength=len(sizes))
+            enclosed[0] = 0
+            # Recover real, fully enclosed source artwork. Avoid guessing
+            # around empty ornaments or swallowing any part of a neighbor.
+            if (enclosed.sum() < frame.size * .06 or
+                    np.any((enclosed > 0) & (enclosed < sizes))):
+                continue
+            result[box] |= filled
+            recovered += 1
+            break
+    return result, recovered
+
+
 def find_silhouettes(rgba, grid=None):
     mask, background = object_mask(rgba)
+    recovered = 0
+    if background == 'solid' and np.median(rgba[0, :, :3]) > 225:
+        mask, recovered = recover_open_ribbons(mask, rgba[..., :3])
     floor = max(36, round(mask.size * .006))
     labels, ids = components(mask, floor)
     sizes = np.bincount(labels.ravel())
@@ -438,11 +516,16 @@ def find_silhouettes(rgba, grid=None):
     baseline_count = len(main_ids)
     expected = grid[0] * grid[1] if grid else None
     separation_pixels = 0
-    split_done = (expected is None and background == 'source_alpha'
-                  and has_independent_bordered_artwork(rgba, labels, main_ids))
+    split_done = ((recovered and expected in (None, baseline_count)) or
+                  (expected is None and background == 'source_alpha'
+                   and has_independent_bordered_artwork(rgba, labels, main_ids)))
     minimum = max(36, round(mask.size * .019))
     irregular = sizes[main_ids].max() > median * 1.45 or sizes[main_ids].min() < median * .43
-    if not split_done and (baseline_count < 4 or irregular or len(ids) > baseline_count or expected):
+    boxes = ndi.find_objects(labels)
+    spans_layout = any(any((side.stop - side.start) > .75 * extent
+                           for side, extent in zip(boxes[index - 1], mask.shape))
+                       for index in main_ids)
+    if not split_done and (baseline_count < 4 or irregular or spans_layout or len(ids) > baseline_count or expected):
         options = artwork_seeds(rgba, mask, minimum)
         n_votes = [int(seeds.max()) for seeds, _ in options]
         options.sort(key=lambda item: (n_votes.count(int(item[0].max())), item[1]), reverse=True)
@@ -515,8 +598,12 @@ def find_silhouettes(rgba, grid=None):
         if background != 'source_alpha':
             piece = ndi.binary_fill_holes(piece)
         core[box] |= piece & (rgba[box][..., 3] > 0)
-    return core, {'background': background, 'sticker_count': count,
-                  'separation_pixels': separation_pixels, 'segmentation': 'silhouette_components'}, mask
+    details = {'background': background, 'sticker_count': count,
+               'separation_pixels': separation_pixels, 'segmentation': 'silhouette_components'}
+    if recovered:
+        details['reconstructed_pale_contours'] = True
+        details['recovered_open_ribbons'] = recovered
+    return core, details, mask
 
 
 def anchor_owners(mask, anchors, supports=()):
