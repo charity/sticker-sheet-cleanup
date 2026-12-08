@@ -365,9 +365,10 @@ def valid_spacing(owners, gap=5):
     return not np.any(occupied & ((minimum != owners) | (maximum != owners)))
 
 def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
-            logo_inches=.5, logo_corner='bottom-left', pieces=None, reuse_borders=False):
+            logo_inches=.5, logo_corner='bottom-left', pieces=None, reuse_borders=False,
+            redraw_source_contours=False):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
-    from border_polish import has_finished_rim, inspect_border, smooth_edge
+    from border_polish import has_finished_rim, inspect_border, redraw_existing_contour, smooth_edge
 
     if gap < 3:
         raise ValueError('gap must be at least 3 pixels')
@@ -382,9 +383,13 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         pieces = [(box, labels[box] == index, None)
                   for index, box in enumerate(ndi.find_objects(labels), 1)]
     if reuse_borders:
-        source_labels, _ = ndi.label(rgba[..., 3] > 0, STRUCTURE)
-        source_boxes = ndi.find_objects(source_labels)
-        retained_by_component = np.bincount(source_labels[core])
+        source_components = []
+        # Alpha below 8 can link neighboring stickers through near-invisible
+        # wash. Try the full alpha first, then isolate those weak joins.
+        for opacity in (1, 8):
+            source_labels, _ = ndi.label(rgba[..., 3] >= opacity, STRUCTURE)
+            source_components.append((source_labels, ndi.find_objects(source_labels),
+                                      np.bincount(source_labels[core])))
     items = []
     for i, (slices, local, bridge) in enumerate(pieces, 1):
         yy, xx = slices
@@ -404,9 +409,12 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         action, reason = 'redraw', 'sticker requires a new border'
         polished = 0
         offset_x = offset_y = padding
-        if reuse_borders and border and not (bridge is not None and bridge.any()):
-            ids = np.unique(source_labels[slices][local])
-            if len(ids) == 1 and ids[0] and retained_by_component[ids[0]] == local.sum():
+        source_contour_used = False
+        if reuse_borders and border:
+            for source_labels, source_boxes, retained_by_component in source_components:
+                ids = np.unique(source_labels[slices][local])
+                if len(ids) != 1 or not ids[0] or retained_by_component[ids[0]] != local.sum():
+                    continue
                 source_box = source_boxes[ids[0] - 1]
                 old_tile = np.pad(rgba[source_box], ((2, 2), (2, 2), (0, 0)))
                 member = np.pad(source_labels[source_box] == ids[0], 2)
@@ -417,17 +425,26 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                 old_artwork[dy:dy + local.shape[0], dx:dx + local.shape[1]] = local
                 action, reason = inspect_border(old_tile, old_artwork, border)
                 finished = action == 'redraw' and has_finished_rim(old_tile, border)
+                redrawn = None
+                if redraw_source_contours and action == 'redraw' and not finished:
+                    redrawn = redraw_existing_contour(old_tile, old_artwork, border)
                 if finished:
                     action, reason = 'keep', 'verified smooth white exterior'
                 if action == 'keep':
                     tile, polished = (old_tile, 0) if finished else smooth_edge(old_tile, old_artwork)
                     if polished:
                         action, reason = 'polish', 'small irregularities in the outer white edge'
+                elif redrawn is not None:
+                    tile, polished = redrawn
+                    reason = 'redrawn on existing thin die-cut contour'
+                if action == 'keep' or action == 'polish' or redrawn is not None:
+                    source_contour_used = True
                     ring = (tile[..., 3] > 0) & ~ndi.binary_fill_holes(old_artwork, STRUCTURE)
                     if finished:
                         ring &= np.all(tile[..., :3] == 255, axis=2)
                     offset_x, offset_y = dx, dy
-        if border and action == 'redraw':
+                break
+        if border and not source_contour_used:
             tile, polished = smooth_edge(tile, padded, force=True)
             ring = (tile[..., 3] > 0) & ~envelope
         visible_y, visible_x = np.nonzero(tile[..., 3])
@@ -1743,15 +1760,21 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
             rgba = np.asarray(prepared)
             core, details, pieces = prepare_tiles(rgba, grid=grid, anchors=anchors, max_trim=max_trim)
             reuse_borders = details['background'] == 'source_alpha'
+            # A complete set of old rims and no cut through the artwork are
+            # evidence that the original contours can guide a safe redraw.
+            redraw_source_contours = (reuse_borders and not details['separation_pixels'] and
+                                      len(details['replaced_white_borders']) == details['sticker_count'])
             try:
                 rendered, layout = arrange(rgba, core, border=border, gap=gap, pieces=pieces,
-                                           reuse_borders=reuse_borders)
+                                           reuse_borders=reuse_borders,
+                                           redraw_source_contours=redraw_source_contours)
             except ReviewRequired:
                 if gap == 3:
                     raise
                 log('Preferred clearance could not fit. Retrying with 3px transparent gutters')
                 rendered, layout = arrange(rgba, core, border=border, gap=3, pieces=pieces,
-                                           reuse_borders=reuse_borders)
+                                           reuse_borders=reuse_borders,
+                                           redraw_source_contours=redraw_source_contours)
             details.update(layout)
             redrawn = {item['source_label'] for item in layout['border_actions'] if item['action'] in ('redraw', 'none')}
             details['replaced_white_borders'] = [rim for rim in details['replaced_white_borders']

@@ -78,6 +78,36 @@ def has_finished_rim(tile, width):
     return bool(len(thickness) and max(1, width - 1) <= np.median(thickness) <= width + 1)
 
 
+def rim_widths(alpha, envelope):
+    outer = ndi.binary_fill_holes(alpha >= 128, NEIGHBORS)
+    contour = outer & ~ndi.binary_erosion(outer, NEIGHBORS)
+    return ndi.distance_transform_cdt(~envelope, metric='chessboard')[contour]
+
+
+def redraw_existing_contour(tile, artwork, width):
+    """Replace a mostly white rim while preserving its narrow cut contour."""
+    alpha = tile[..., 3]
+    envelope = ndi.binary_fill_holes(artwork, NEIGHBORS)
+    rim = (alpha > 0) & ~envelope
+    substantial = rim & (alpha >= 192)
+    if not substantial.any():
+        return None
+    colors = tile[..., :3][substantial]
+    white = (colors.min(axis=1) >= 240) & (np.ptp(colors, axis=1) <= 9)
+    if white.mean() < .92:
+        return None
+    distances = rim_widths(alpha, envelope)
+    if (not len(distances) or not max(2, width - 2) <= np.median(distances) <= width + 1
+            or np.percentile(distances, 95) > width + 2):
+        return None
+    redraw = tile.copy()
+    redraw[..., :3][rim] = 255
+    polished, changed = smooth_edge(redraw, artwork)
+    if ndi.label(polished[..., 3] > 0, NEIGHBORS)[1] == 1:
+        return polished, changed
+    return None
+
+
 def inspect_border(tile, artwork, width):
     """Return the action for an isolated sticker and its confidently identified core."""
     alpha = tile[..., 3]
@@ -93,9 +123,7 @@ def inspect_border(tile, artwork, width):
     collar = ndi.binary_dilation(envelope, NEIGHBORS, iterations=2) & ~envelope
     if np.count_nonzero(collar & (alpha >= 128)) < .97 * collar.sum():
         return 'redraw', 'white border too thin or incomplete'
-    outer = ndi.binary_fill_holes(alpha >= 128, NEIGHBORS)
-    contour = outer & ~ndi.binary_erosion(outer, NEIGHBORS)
-    distances = ndi.distance_transform_cdt(~envelope, metric='chessboard')[contour]
+    distances = rim_widths(alpha, envelope)
     if not len(distances) or np.median(distances) < max(2, width - 2):
         return 'redraw', 'white border too thin'
     if np.median(distances) > width + 1 or np.percentile(distances, 95) > width + 3:

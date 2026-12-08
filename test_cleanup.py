@@ -240,6 +240,30 @@ class CleanupTests(unittest.TestCase):
         report = json.loads(original.with_name('cream-report.json').read_text())
         self.assertEqual(len(report['stages'][-1]['details']['replaced_white_borders']), 1)
 
+    def test_redraw_preserves_thin_contours_linked_by_faint_alpha(self):
+        source = self.root / 'faint-join.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        for x in (55, 274):
+            draw.rounded_rectangle((x, 65, x + 165, 253), radius=27, fill=(157, 151, 154, 160))
+            draw.rounded_rectangle((x + 1, 66, x + 164, 252), radius=26, fill='white')
+            draw.rounded_rectangle((x + 6, 71, x + 159, 247), radius=21, fill='#124981')
+            draw.ellipse((x + 31, 104, x + 60, 133), fill=IVORY)
+        draw.line((221, 150, 273, 150), fill=(242, 242, 242, 5))
+        image.save(source)
+
+        self.cli('--debug', source)
+        self.geometry(source, 2)
+        with Image.open(source) as cleaned:
+            pixels = np.array(cleaned)
+        self.assertFalse(pixels[150, 221:274, 3].any())
+        self.assertEqual(pixels[65, 136, :3].tolist(), [255, 255, 255])
+        np.testing.assert_array_equal(pixels[104:134, 85:116], np.asarray(image)[104:134, 85:116])
+        report = json.loads(source.with_name('faint-join-report.json').read_text())
+        actions = report['stages'][-1]['details']['border_actions']
+        self.assertTrue(all(action['reason'] == 'redrawn on existing thin die-cut contour' for action in actions))
+        self.assertIn('unchanged', self.cli(source).stdout)
+
     def test_open_colored_ribbon_keeps_the_paper_and_artwork_inside(self):
         original = self.root / 'open-ribbon.png'
         paper = (250, 246, 236)
