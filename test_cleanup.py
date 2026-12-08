@@ -285,6 +285,33 @@ class CleanupTests(unittest.TestCase):
         report = json.loads(original.with_name('ornament-report.json').read_text())
         self.assertEqual(report['stages'][-1]['details']['bridged_fragments'], 1)
 
+    def test_removes_baked_cream_halo_without_removing_paper_inside_the_ribbon(self):
+        original = self.root / 'baked-paper.png'
+        matte = (251, 244, 231)
+        halo = (253, 234, 211)
+        purple = (93, 73, 165)
+        cream = (249, 233, 209)
+        image = Image.new('RGB', (616, 352), matte)
+        draw = ImageDraw.Draw(image)
+        for x in (48, 320):
+            draw.rectangle((x - 11, 55, x + 199, 275), fill=halo)
+            draw.rectangle((x + 24, 51, x + 45, 62), fill=halo)
+            draw.rectangle((x, 66, x + 188, 264), fill=purple)
+            draw.rectangle((x + 11, 77, x + 177, 253), fill=cream)
+            draw.ellipse((x + 98, 128, x + 145, 183), fill='#202020')
+        image.save(original)
+
+        run = self.cli('--copy', '--debug', original)
+        self.assertIn('trimmed an inferred cream halo', run.stderr)
+        output = original.with_name('baked-paper-clean.png')
+        self.geometry(output, 2)
+        with Image.open(output) as cleaned:
+            actual = np.asarray(cleaned)
+            np.testing.assert_array_equal(actual[66:265, 48:237, :3], np.asarray(image)[66:265, 48:237])
+            self.assertEqual(actual[51, 80, 3], 0)
+        report = json.loads(original.with_name('baked-paper-report.json').read_text())
+        self.assertTrue(all(rim.get('baked_paper_pixels') for rim in report['stages'][-1]['details']['replaced_white_borders']))
+
     def test_cleanup_only_removes_exterior_fringe(self):
         original = self.root / 'fringe.png'
         image = Image.new('RGBA', (240, 120))

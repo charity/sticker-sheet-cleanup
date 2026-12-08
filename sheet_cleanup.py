@@ -1722,6 +1722,8 @@ def cleanup_review(details, minimum_pixels=150):
         changes.append(f'Cleanup added white bridges to detached pieces ({bridge:,} pixels)')
     if details.get('reconstructed_pale_contours'):
         changes.append('Cleanup reconstructed some pale edges')
+    if any(rim.get('baked_paper_pixels') for rim in details.get('replaced_white_borders', [])):
+        changes.append('Cleanup trimmed an inferred cream halo near the artwork')
     if changes:
         return '. '.join(changes) + '. Inspect the result before printing.'
     return None

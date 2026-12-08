@@ -264,6 +264,54 @@ def _strip_rim_mask(white, mask, width, ornaments=None):
     return mask
 
 
+def strip_baked_paper_rim(rgb, mask, width, background):
+    """Remove a warm paper halo when it is distinct from a pale solid matte."""
+    if width < 6:
+        return mask
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
+    pale = ((low >= 195) & (red >= 222) & (red >= green - 2) &
+            (green >= blue - 2) & (high - low <= 65))
+    depth = ndi.distance_transform_cdt(np.pad(ndi.binary_fill_holes(mask), 1),
+                                      metric='chessboard')[1:-1, 1:-1]
+    outer = mask & (depth <= 3)
+    if np.count_nonzero(outer & pale) < .62 * outer.sum():
+        return mask
+
+    # Recover a connected body from the graphic edges and all artwork too
+    # deep to trim. Opening discards flecks connected by a single noisy pixel.
+    protected = mask & (depth > width)
+    supported_art = ndi.binary_fill_holes(ndi.binary_opening(mask & ~pale, EIGHT))
+    support = supported_art | protected
+    labels, count = ndi.label(support, EIGHT)
+    if count == 0:
+        return mask
+    sizes = np.bincount(labels.ravel())
+    body = ndi.binary_fill_holes(labels == sizes[1:].argmax() + 1) & mask
+    if (protected & ~body).any() or body.sum() < .65 * mask.sum():
+        return mask
+
+    # Leave a little original paper around engraving that crosses the frame.
+    ink = body & (high < 145)
+    padded = np.pad(body | (ndi.binary_dilation(ink, EIGHT, iterations=3) & mask), 5)
+    closed = ndi.binary_closing(padded, EIGHT, iterations=5)[5:-5, 5:-5]
+    body |= closed & mask
+    removed = mask & ~body
+    if (removed.sum() < .025 * mask.sum() or
+            np.count_nonzero(removed & pale) < .97 * removed.sum() or
+            np.median(blue[removed]) > background[2] - 8):
+        return mask
+    boundary = body & ~ndi.binary_erosion(body, EIGHT)
+    if np.count_nonzero(boundary & ~pale) < .65 * boundary.sum():
+        return mask
+    # An isolated line or ornament beyond the candidate contour may be art.
+    contrast = (high < 155) | ((low < 190) & (high - low > 32))
+    fragments, _ = ndi.label(removed & contrast, EIGHT)
+    if np.bincount(fragments.ravel())[1:].max(initial=0) >= 25:
+        return mask
+    return body
+
+
 def white_fringe_mask(rgba):
     """Select shallow pale residue open to the exterior transparency."""
     visible = rgba[..., 3] > 0
@@ -765,7 +813,7 @@ def fill_checker_gaps(rgba, owners):
         owners[region][restored] = index
 
 
-def strip_owner_rims(rgba, owners, width):
+def strip_owner_rims(rgba, owners, width, paper_color=None):
     """Find existing die-cut material separately for each sticker."""
     replaced = []
     rim_pixels = np.zeros(owners.shape, dtype=bool)
@@ -776,14 +824,22 @@ def strip_owner_rims(rgba, owners, width):
             local = owners[box]
             labels, _ = ndi.label(local == index, EIGHT)
             removed = 0
+            baked_paper_pixels = 0
             for component, region in enumerate(ndi.find_objects(labels), 1):
                 original = labels[region] == component
-                core = strip_white_rim(rgba[box][region][..., :3], original, width)
+                rgb = rgba[box][region][..., :3]
+                core = strip_white_rim(rgb, original, width)
+                if core is original and paper_color is not None:
+                    core = strip_baked_paper_rim(rgb, original, width, paper_color)
+                    baked_paper_pixels += int((original & ~core).sum())
                 rim = original & ~core
                 rim_pixels[box][region] |= rim
                 removed += int(rim.sum())
             if removed:
-                replaced.append({'source_label': index, 'removed_pixels': removed})
+                replacement = {'source_label': index, 'removed_pixels': removed}
+                if baked_paper_pixels:
+                    replacement['baked_paper_pixels'] = baked_paper_pixels
+                replaced.append(replacement)
     return rim_pixels, replaced
 
 
@@ -808,7 +864,14 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
     if anchors is not None and details['background'] == 'source_alpha' and deep:
         deleted = trim_dark_join(rgba, mask, owners)
         details['guided_trim_pixels'] = deleted
-    rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim)
+    paper_color = None
+    if details['background'] == 'solid':
+        rgb = rgba[..., :3]
+        edge = np.concatenate((rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]))
+        matte = np.median(edge, axis=0)
+        if matte[2] >= 210 and matte[0] - matte[2] >= 9:
+            paper_color = matte
+    rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim, paper_color)
     owners[rim_pixels] = 0
     details['replaced_white_borders'] = replaced
     if details['background'] == 'source_alpha':
