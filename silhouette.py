@@ -813,7 +813,30 @@ def fill_checker_gaps(rgba, owners):
         owners[region][restored] = index
 
 
-def strip_owner_rims(rgba, owners, width, paper_color=None):
+def trim_joined_rim_residue(rgba, core, width):
+    """Drop shallow edge residue unsupported by the opaque artwork contour."""
+    rgb, alpha = rgba[..., :3], rgba[..., 3]
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    chroma = high - low
+    solid = core & (alpha >= 215) & ((low < 215) | (chroma > 22))
+    labels, count = ndi.label(ndi.binary_opening(solid, EIGHT), EIGHT)
+    if not count:
+        return core
+    sizes = np.bincount(labels.ravel())
+    body = ndi.binary_fill_holes(labels == sizes[1:].argmax() + 1)
+    depth = ndi.distance_transform_cdt(np.pad(ndi.binary_fill_holes(core), 1),
+                                      metric='chessboard')[1:-1, 1:-1]
+    candidate = core & (ndi.binary_dilation(body, EIGHT) | (depth > min(8, width)))
+    removed = core & ~candidate
+    weak = alpha < 215
+    ink = (low < 190) & ((high < 170) | (chroma > 35))
+    if (np.count_nonzero(removed & weak) < 64 or removed.sum() > .015 * core.sum()
+            or (removed & ink & ~weak).any() or ndi.label(candidate, EIGHT)[1] != 1):
+        return core
+    return candidate
+
+
+def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False):
     """Find existing die-cut material separately for each sticker."""
     replaced = []
     rim_pixels = np.zeros(owners.shape, dtype=bool)
@@ -825,10 +848,16 @@ def strip_owner_rims(rgba, owners, width, paper_color=None):
             labels, _ = ndi.label(local == index, EIGHT)
             removed = 0
             baked_paper_pixels = 0
+            join_residue_pixels = 0
             for component, region in enumerate(ndi.find_objects(labels), 1):
                 original = labels[region] == component
-                rgb = rgba[box][region][..., :3]
+                pixels = rgba[box][region]
+                rgb = pixels[..., :3]
                 core = strip_white_rim(rgb, original, width)
+                if core is not original and clean_join_residue:
+                    trimmed = trim_joined_rim_residue(pixels, core, width)
+                    join_residue_pixels += int((core & ~trimmed).sum())
+                    core = trimmed
                 if core is original and paper_color is not None:
                     core = strip_baked_paper_rim(rgb, original, width, paper_color)
                     baked_paper_pixels += int((original & ~core).sum())
@@ -839,6 +868,8 @@ def strip_owner_rims(rgba, owners, width, paper_color=None):
                 replacement = {'source_label': index, 'removed_pixels': removed}
                 if baked_paper_pixels:
                     replacement['baked_paper_pixels'] = baked_paper_pixels
+                if join_residue_pixels:
+                    replacement['join_residue_pixels'] = join_residue_pixels
                 replaced.append(replacement)
     return rim_pixels, replaced
 
@@ -871,7 +902,9 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
         matte = np.median(edge, axis=0)
         if matte[2] >= 210 and matte[0] - matte[2] >= 9:
             paper_color = matte
-    rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim, paper_color)
+    clean_join_residue = (details['background'] == 'source_alpha' and
+                          details['separation_pixels'] > 0)
+    rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim, paper_color, clean_join_residue)
     owners[rim_pixels] = 0
     details['replaced_white_borders'] = replaced
     if details['background'] == 'source_alpha':

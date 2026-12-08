@@ -12,6 +12,7 @@ from scipy import ndimage as ndi
 
 from regression import measure
 from sheet_cleanup import cleanup_review
+from silhouette import trim_joined_rim_residue
 
 CLI = Path(__file__).with_name('sheet_cleanup.py')
 IVORY = (252, 239, 216, 255)
@@ -129,6 +130,19 @@ class CleanupTests(unittest.TestCase):
         note = cleanup_review({'separation_pixels': 150, 'source_deep_pixels_omitted': 148})
         self.assertIn('(150 pixels flagged)', note)
         self.assertEqual(note.count('Inspect the result'), 1)
+
+    def test_joined_rim_residue_trim_protects_ink_at_the_edge(self):
+        rgba = np.zeros((164, 146, 4), dtype=np.uint8)
+        rgba[15:149, 17:127] = (38, 83, 170, 253)
+        rgba[24:141, 11] = (181, 195, 211, 163)
+        rgba[24, 12:17] = (232, 235, 242, 250)
+        core = rgba[..., 3] > 0
+        trimmed = trim_joined_rim_residue(rgba, core, 24)
+        np.testing.assert_array_equal(trimmed[15:149, 17:127], True)
+        self.assertFalse(trimmed[24:141, 11].any())
+
+        rgba[65:73, 11] = (16, 16, 16, 253)
+        self.assertIs(trim_joined_rim_residue(rgba, core, 24), core)
 
     def test_replaces_thick_and_thin_rims_independently(self):
         source = self.root / 'mixed.png'
