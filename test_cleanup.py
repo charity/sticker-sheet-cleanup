@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
 
+from border_polish import new_rim_pinholes
 from regression import measure
 from sheet_cleanup import cleanup_review
 from silhouette import trim_joined_rim_residue
@@ -254,8 +255,8 @@ class CleanupTests(unittest.TestCase):
         report = json.loads(original.with_name('cream-report.json').read_text())
         self.assertEqual(len(report['stages'][-1]['details']['replaced_white_borders']), 1)
 
-    def test_redraw_preserves_thin_contours_linked_by_faint_alpha(self):
-        source = self.root / 'faint-join.png'
+    def test_redraw_preserves_thin_contours_and_openings_at_translucent_joins(self):
+        source = self.root / 'translucent-join.png'
         image = Image.new('RGBA', (616, 352))
         draw = ImageDraw.Draw(image)
         for x in (55, 274):
@@ -263,7 +264,8 @@ class CleanupTests(unittest.TestCase):
             draw.rounded_rectangle((x + 1, 66, x + 164, 252), radius=26, fill='white')
             draw.rounded_rectangle((x + 6, 71, x + 159, 247), radius=21, fill='#124981')
             draw.ellipse((x + 31, 104, x + 60, 133), fill=IVORY)
-        draw.line((221, 150, 273, 150), fill=(242, 242, 242, 5))
+            draw.ellipse((x + 74, 194, x + 82, 201), fill=(0, 0, 0, 0))
+        draw.line((221, 150, 273, 150), fill=(242, 242, 242, 64))
         image.save(source)
 
         self.cli('--debug', source)
@@ -273,10 +275,25 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(pixels[150, 221:274, 3].any())
         self.assertEqual(pixels[65, 136, :3].tolist(), [255, 255, 255])
         np.testing.assert_array_equal(pixels[104:134, 85:116], np.asarray(image)[104:134, 85:116])
-        report = json.loads(source.with_name('faint-join-report.json').read_text())
+        np.testing.assert_array_equal(pixels[194:202, 129:138, 3], np.asarray(image)[194:202, 129:138, 3])
+        report = json.loads(source.with_name('translucent-join-report.json').read_text())
         actions = report['stages'][-1]['details']['border_actions']
         self.assertTrue(all(action['reason'] == 'redrawn on existing thin die-cut contour' for action in actions))
         self.assertIn('unchanged', self.cli(source).stdout)
+
+    def test_keeps_original_openings_when_filling_new_rim_slits(self):
+        tile = np.zeros((30, 30, 4), dtype=np.uint8)
+        tile[3:27, 3:27] = 255
+        tile[10:15, 5] = 0
+        tile[12:16, 12:16] = 0
+        tile[19:21, 20:22] = 0
+        source_alpha = tile[..., 3].copy()
+        source_alpha[10:15, 3:5] = 0  # The rebuild closes the end of a slit.
+        source_alpha[19:21, 20:22] = 255
+        fill = new_rim_pinholes(tile, source_alpha, np.zeros(tile.shape[:2], dtype=bool), 5)
+        self.assertTrue(fill[10:15, 5].all())
+        self.assertFalse(fill[12:16, 12:16].any())
+        self.assertTrue(fill[19:21, 20:22].all())
 
     def test_open_colored_ribbon_keeps_the_paper_and_artwork_inside(self):
         original = self.root / 'open-ribbon.png'

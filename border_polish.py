@@ -18,6 +18,26 @@ def rim_pinholes(alpha, protected):
     return holes & (np.bincount(labels.ravel())[labels] <= 9)
 
 
+def new_rim_pinholes(tile, source_alpha, artwork, width):
+    """Find the small holes and narrow slits created by a rebuilt rim."""
+    opaque = tile[..., 3] >= 128
+    holes = ndi.binary_fill_holes(opaque, NEIGHBORS) & ~opaque
+    labels, count = ndi.label(holes, NEIGHBORS)
+    protected = np.bincount(labels[holes & artwork], minlength=count + 1)
+    source_opaque = source_alpha >= 128
+    original_holes = ndi.binary_fill_holes(source_opaque, NEIGHBORS) & ~source_opaque
+    overlaps_hole = np.bincount(labels[holes & original_holes], minlength=count + 1)
+    outside_source = np.bincount(labels[holes & ~source_opaque], minlength=count + 1)
+    sizes = np.bincount(labels.ravel())
+    narrow = np.zeros(count + 1, dtype=bool)
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        narrow[index] = min(side.stop - side.start for side in box) == 1
+    fill = ((protected == 0) & (overlaps_hole == 0) &
+            (((outside_source == 0) & (sizes <= (2 * width) ** 2)) |
+             (narrow & (sizes <= 2 * width))))
+    return holes & fill[labels]
+
+
 def smooth_edge(tile, artwork, *, force=False):
     """Antialias a short-scale contour while retaining the artwork and interior holes."""
     alpha = tile[..., 3]
@@ -93,8 +113,10 @@ def redraw_existing_contour(tile, artwork, width):
     if not substantial.any():
         return None
     colors = tile[..., :3][substantial]
-    white = (colors.min(axis=1) >= 240) & (np.ptp(colors, axis=1) <= 9)
-    if white.mean() < .92:
+    low, chroma = colors.min(axis=1), np.ptp(colors, axis=1)
+    white = (low >= 240) & (chroma <= 9)
+    pale = (low >= 220) & (chroma <= 22)
+    if white.mean() < .75 or pale.mean() < .94:
         return None
     distances = rim_widths(alpha, envelope)
     if (not len(distances) or not max(2, width - 2) <= np.median(distances) <= width + 1

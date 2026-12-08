@@ -368,7 +368,8 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             logo_inches=.5, logo_corner='bottom-left', pieces=None, reuse_borders=False,
             redraw_source_contours=False):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
-    from border_polish import has_finished_rim, inspect_border, redraw_existing_contour, smooth_edge
+    from border_polish import (has_finished_rim, inspect_border, new_rim_pinholes,
+                              redraw_existing_contour, smooth_edge)
 
     if gap < 3:
         raise ValueError('gap must be at least 3 pixels')
@@ -383,10 +384,13 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         pieces = [(box, labels[box] == index, None)
                   for index, box in enumerate(ndi.find_objects(labels), 1)]
     if reuse_borders:
+        source_alpha = np.pad(rgba[..., 3], border + 2)
         source_components = []
-        # Alpha below 8 can link neighboring stickers through near-invisible
-        # wash. Try the full alpha first, then isolate those weak joins.
-        for opacity in (1, 8):
+        # Test low-opacity joins first. With a complete set of rims and no
+        # artwork cut, the foreground threshold can also recover contours
+        # separated by segmentation but connected by translucent residue.
+        opacities = (1, 8, 16, 96) if redraw_source_contours else (1, 8)
+        for opacity in opacities:
             source_labels, _ = ndi.label(rgba[..., 3] >= opacity, STRUCTURE)
             source_components.append((source_labels, ndi.find_objects(source_labels),
                                       np.bincount(source_labels[core])))
@@ -447,6 +451,17 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         if border and not source_contour_used:
             tile, polished = smooth_edge(tile, padded, force=True)
             ring = (tile[..., 3] > 0) & ~envelope
+        if reuse_borders and border and action == 'redraw':
+            if source_contour_used:
+                old_alpha, protected = old_tile[..., 3], old_artwork
+            else:
+                old_alpha = source_alpha[yy.start:yy.stop + 2 * padding,
+                                         xx.start:xx.stop + 2 * padding]
+                protected = padded
+            pinholes = new_rim_pinholes(tile, old_alpha, protected, border)
+            tile[pinholes] = 255
+            polished += int(pinholes.sum())
+            ring |= pinholes
         visible_y, visible_x = np.nonzero(tile[..., 3])
         y0, y1 = visible_y.min(), visible_y.max() + 1
         x0, x1 = visible_x.min(), visible_x.max() + 1
