@@ -13,7 +13,7 @@ from scipy import ndimage as ndi
 from border_polish import new_rim_pinholes
 from regression import measure
 from sheet_cleanup import cleanup_review
-from silhouette import trim_joined_rim_residue
+from silhouette import stripped_rim_residue, trim_joined_rim_residue
 
 CLI = Path(__file__).with_name('sheet_cleanup.py')
 IVORY = (252, 239, 216, 255)
@@ -145,6 +145,21 @@ class CleanupTests(unittest.TestCase):
         rgba[65:73, 11] = (16, 16, 16, 253)
         self.assertIs(trim_joined_rim_residue(rgba, core, 24), core)
 
+    def test_strip_residue_removes_thin_pale_strands_in_the_old_rim_area(self):
+        rgba = np.zeros((90, 120, 4), dtype=np.uint8)
+        rgba[20:75, 25:95] = (38, 83, 170, 253)
+        rgba[21:72, 20] = (248, 227, 205, 230)
+        rgba[21, 21:25] = (248, 227, 205, 230)
+        rgba[22:60, 98] = (38, 83, 170, 253)
+        rgba[22, 95:98] = (38, 83, 170, 253)
+        vicinity = np.zeros(rgba.shape[:2], dtype=bool)
+        vicinity[10:80, 15:102] = True
+
+        residue = stripped_rim_residue(rgba, vicinity)
+        self.assertTrue(residue[24:72, 20].all())
+        self.assertFalse(residue[22:60, 98].any())
+        self.assertFalse(residue[20:75, 25:95].any())
+
     def test_replaces_thick_and_thin_rims_independently(self):
         source = self.root / 'mixed.png'
         size = (352, 616)
@@ -174,6 +189,10 @@ class CleanupTests(unittest.TestCase):
         self.cli('--strip-only', '--copy', source)
         with Image.open(output) as stripped:
             np.testing.assert_array_equal(np.asarray(stripped), bare)
+        stripped_bytes = output.read_bytes()
+        self.assertIn('unchanged', self.cli('--strip-only', output).stdout)
+        self.assertEqual(output.read_bytes(), stripped_bytes)
+        self.assertFalse((self.root / '.originals').exists())
         output.unlink()
 
         anchors = json.dumps([[.18, .25], [.55, .25], [.34, .72]])

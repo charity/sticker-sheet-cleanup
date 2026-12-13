@@ -363,6 +363,43 @@ def white_fringe_mask(rgba):
     return removed
 
 
+def stripped_rim_residue(rgba, vicinity):
+    """Find pale fringe and thin leftover strands near a just-removed rim."""
+    residue = white_fringe_mask(rgba) & vicinity
+    visible = rgba[..., 3] > 0
+    labels, _ = ndi.label(visible, EIGHT)
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        nearby = vicinity[box]
+        if not nearby.any():
+            continue
+        original = labels[box] == index
+        trim = residue[box] & original
+        part = original & ~trim
+        opened = ndi.binary_opening(part, EIGHT, iterations=2)
+        strands, count = ndi.label(part & ~ndi.binary_dilation(opened, EIGHT), EIGHT)
+        sizes = np.bincount(strands.ravel())
+        rgb = rgba[box][..., :3]
+        low = rgb.min(axis=2)
+        pale = (low >= 180) & (np.ptp(rgb, axis=2) <= 65)
+        outside = np.bincount(strands[~nearby], minlength=count + 1)
+        ink = np.bincount(strands[low < 160], minlength=count + 1)
+        pale_count = np.bincount(strands[pale], minlength=count + 1)
+        removable = (outside == 0) & (ink == 0) & (pale_count >= .8 * sizes) & (sizes <= 420)
+        removable[0] = False
+        trim |= removable[strands]
+        if trim.any():
+            kept, count = ndi.label(original & ~trim, EIGHT)
+            if count > 1:
+                sizes = np.bincount(kept.ravel())
+                flakes = (kept > 0) & (kept != sizes[1:].argmax() + 1)
+                if flakes.sum() > 36 or (flakes & ~(nearby & pale)).any():
+                    trim[:] = False
+                else:
+                    trim |= flakes
+            residue[box][original] = trim[original]
+    return residue
+
+
 def object_mask(rgba, allow_grid=True):
     alpha = rgba[..., 3]
     rgb = rgba[..., :3]

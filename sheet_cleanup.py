@@ -1347,7 +1347,8 @@ STAGES = ('background', 'strip', 'border', 'separate', 'cleanup', 'polish')
 
 def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None):
     log = verbose or (lambda message: None)
-    from silhouette import find_silhouettes, object_mask, strip_owner_rims, white_fringe_mask
+    from silhouette import (find_silhouettes, object_mask, strip_owner_rims, stripped_rim_residue,
+                            white_fringe_mask)
 
     rgba = np.array(image.convert('RGBA'))
     mask = rgba[..., 3] > 0
@@ -1401,8 +1402,18 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
         if not (mask & ~rims & ~fringe).any():
             raise ValueError('Stripping would remove all visible artwork')
         rgba[rims | fringe] = 0
+        residue_pixels = 0
+        if replaced:
+            # Revisit only the area of a confirmed rim on this pass. Repeated
+            # calls with no remaining rim should leave bare artwork alone.
+            vicinity = ndi.binary_dilation(rims, STRUCTURE, iterations=min(3, max_trim))
+            residue = stripped_rim_residue(rgba, vicinity)
+            rgba[residue] = 0
+            residue_pixels = int(residue.sum())
+            log(f'Strip: removed {residue_pixels:,} pixels of leftover rim fringe')
         return Image.fromarray(rgba), {'stage': 'strip', 'removed_detached_rings': removed_rings,
-                                       'removed_white_borders': replaced, 'max_trim_px': max_trim}
+                                       'removed_white_borders': replaced, 'max_trim_px': max_trim,
+                                       'removed_rim_fringe_pixels': residue_pixels}
     if step == 'border':
         log(f'Border: adding {border}px pure-white die-cut outlines')
         if border == 0:
@@ -1807,7 +1818,7 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
             current, details = run_stage(current,step,border,gap,max_trim,grid,log)
             report['stages'].append({'stage':step,'details':details})
         log('Completed '+step)
-    if steps in (['all'], ['polish']) and current.size == image.size:
+    if steps in (['all'], ['polish'], ['strip']) and current.size == image.size:
         before, after = np.asarray(image.convert('RGBA')), np.asarray(current)
         visible = (before[..., 3] > 0) | (after[..., 3] > 0)
         report['unchanged'] = bool(np.array_equal(before[visible], after[visible]))
