@@ -4,7 +4,15 @@ I make sticker sheets with ChatGPT and use StixCut and Liene PixCut to print and
 
 > **Use at your own risk.** Like most CTOs, I do not read the code. I _do_ look at stickers. The robot can count to seven and pass all tests and still fuck up where it put sticker 8.
 
-## Get started
+## How to use it
+
+1. **Generate a sticker sheet on a 7:4 canvas.** I use ChatGPT. Give it your list of slogans and say how many columns and rows you want. For example, ask for eight stickers in four columns and two rows on a landscape 7:4 canvas.
+2. **Save the PNG and run cleanup.** In Terminal, activate the virtual environment from the setup section below, then run `python sheet_cleanup.py "my stickers.png"`. Cleanup updates the file and saves the original under `.originals/`. Add `--copy` to get a separate `my stickers-clean.png` for a trial run. Open the result and check the sticker count and any seams flagged by the script.
+3. **Open the cleaned PNG in StixCut.** Choose landscape, make the sheet as large as it will fit, then print.
+
+Full cleanup removes the inferred background and produces a transparent 7:4 RGBA PNG. It keeps good white borders, smooths rough ones, and rebuilds borders when needed. It moves whole stickers to create transparent gutters without resampling the artwork. The targets are a 5-pixel white rim and a 5-pixel gutter.
+
+## Setup
 
 Install Python 3.11 or newer. On macOS, open Terminal and run the commands below.
 
@@ -13,21 +21,18 @@ git clone --branch build-029-candidate https://github.com/charity/sticker-sheet-
 cd sticker-sheet-cleanup
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+source .venv/bin/activate
 ```
 
 The examples use `build-029-candidate`, which contains the current CLI and the options documented here.
 
-Run cleanup on a copy of your sheet first.
+Use this command to keep the original in place and see what the script did.
 
 ```bash
-.venv/bin/python sheet_cleanup.py --copy --debug "my stickers.png"
+python sheet_cleanup.py --copy --debug "my stickers.png"
 ```
 
-1. Open `my stickers-clean.png` and count the stickers. Zoom in on joins, lettering near the perimeter, and any colored artwork that runs right up to the border.
-2. If the terminal prints a review note, compare the area with the original. A warning about a split or a converted non-white rim means that area needs a visual check. The JSON report has the detailed counts.
-3. Bring the cleaned PNG into your StixCut or Liene PixCut workflow. Check the physical size and cut preview in the software you use to send the job. Print one test sheet before committing to a batch.
-
-Full cleanup removes the inferred background and produces a transparent 7:4 RGBA PNG. It keeps good white borders, smooths rough ones, and rebuilds borders when needed. It moves whole stickers to create transparent gutters without resampling the artwork. The targets are a 5-pixel white rim and a 5-pixel gutter. When a split is ambiguous, inspect the result before printing.
+If cleanup warns about a split or a converted non-white rim, compare that area with the original before printing. The JSON report has the detailed counts.
 
 ## Choose the pass you need
 
