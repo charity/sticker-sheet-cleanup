@@ -1115,9 +1115,9 @@ def strip_white_rim_over_dark_keyline(rgb, mask, width, core):
 
 
 def strip_layered_rim(rgba, mask, width):
-    """Recover the artwork inside a pale rim with an extra outline or burrs."""
+    """Recover artwork inside an old pale cut band and classify its residue."""
     if width < 6:
-        return mask
+        return mask, False
     from border_polish import rim_widths
 
     rgb, alpha = rgba[..., :3], rgba[..., 3]
@@ -1129,39 +1129,51 @@ def strip_layered_rim(rgba, mask, width):
     ink = np.pad(mask & ~pale, 2)
     labels, count = ndi.label(ndi.binary_opening(ink, EIGHT), EIGHT)
     if not count:
-        return mask
+        return mask, False
     areas = np.bincount(labels.ravel())
     body = ndi.binary_fill_holes(labels == areas[1:].argmax() + 1, EIGHT)
     core = mask & ndi.binary_fill_holes(ndi.binary_dilation(body, EIGHT) & ink, EIGHT)[2:-2, 2:-2]
     if core.sum() < .84 * mask.sum() or ndi.label(core, EIGHT)[1] != 1:
-        return mask
+        return mask, False
     edge = core & ~ndi.binary_erosion(core, EIGHT)
-    if np.count_nonzero(edge & (high < 180)) < .40 * edge.sum():
-        return mask
+    dark_edge = np.mean(high[edge] < 180)
+    if dark_edge < .40:
+        return mask, False
     distance = ndi.distance_transform_edt(~core)
     if width < 24 and (mask & (distance > width)).any():
-        return mask
+        return mask, False
     collar = (distance > 0) & (distance <= 2)
-    if np.count_nonzero(collar & pale & (alpha >= 32)) < .90 * collar.sum():
-        return mask
+    pale_collar = np.mean((pale & (alpha >= 32))[collar])
+    if pale_collar < .90:
+        return mask, False
     solid = mask & ~core & (alpha >= 192)
-    if not solid.any() or pale[solid].mean() < .74:
-        return mask
+    if not solid.any():
+        return mask, False
+    pale_share = pale[solid].mean()
+    if pale_share < .74:
+        return mask, False
     if np.count_nonzero(solid & (chroma > 45)) > .025 * edge.sum():
-        return mask
+        return mask, False
     widths = rim_widths(np.pad(np.where(mask, alpha, 0), 1), np.pad(core, 1))
     if not len(widths):
-        return mask
-    typical_width, broad_width = np.percentile(widths, [50, 95])
+        return mask, False
+    typical_width, broad_width, peak_width = np.percentile(widths, [50, 95, 99])
     if typical_width > width:
-        return mask
+        return mask, False
+    # A cream band may still occupy much of the original rim beneath a
+    # successful white overlay. Require a nearly closed pale/dark boundary.
+    red, blue = rgb[..., 0][solid], rgb[..., 2][solid]
+    cream = (typical_width >= 3 and pale_share >= .94 and pale_collar >= .96
+             and dark_edge >= .60
+             and np.mean(pale[solid] & (red.astype(np.int16) - blue >= 12)) >= .25)
     extra_ink = solid & (high < 210) & (distance >= 3)
     # An interior pale band plus exterior ink identifies the extra outline.
     # A mostly pale tail can also extend beyond an otherwise ordinary rim.
     uneven = broad_width > max(10, typical_width + 4)
-    if np.count_nonzero(extra_ink) < .14 * edge.sum() and not uneven:
-        return mask
-    return core
+    burrs = pale_share >= .94 and peak_width >= max(9, typical_width + 4)
+    if not (cream or uneven or burrs or np.count_nonzero(extra_ink) >= .14 * edge.sum()):
+        return mask, False
+    return core, cream
 
 
 def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False,
@@ -1188,9 +1200,14 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                 pixels = rgba[box][region]
                 rgb = pixels[..., :3]
                 core = strip_white_rim(rgb, original, width)
-                layered = strip_layered_rim(pixels, original, width) if detect_tinted else original
+                layered, cream = (strip_layered_rim(pixels, original, width)
+                                  if detect_tinted else (original, False))
                 if layered is not original:
-                    layered_rim_pixels += int((original & ~layered).sum())
+                    count = int((original & ~layered).sum())
+                    if cream:
+                        tinted_rim_pixels += count
+                    else:
+                        layered_rim_pixels += count
                     core = layered
                 elif detect_tinted:
                     extended = strip_white_rim_over_dark_keyline(rgb, original, width, core)

@@ -630,6 +630,36 @@ class CleanupTests(unittest.TestCase):
         self.assertGreater(details['replaced_white_borders'][0]['layered_rim_pixels'], 0)
         self.assertIn('unchanged', self.cli(source).stdout)
 
+    def test_rebuilds_locally_ragged_white_rims_and_cream_beneath_white(self):
+        for cream_band in (False, True):
+            with self.subTest(cream_band=cream_band):
+                source = self.root / f'rim-{cream_band}.png'
+                image = Image.new('RGBA', (616, 352))
+                draw = ImageDraw.Draw(image)
+                cream = (248, 239, 223, 255)
+                pad = 5 if cream_band else 0
+                draw.rectangle((45-pad, 45-pad, 264+pad, 284+pad), fill='white')
+                if cream_band:
+                    draw.rectangle((45, 45, 264, 284), fill=cream)
+                else:
+                    draw.rectangle((143, 40, 168, 45), fill='white')
+                draw.rectangle((50, 50, 259, 279), fill='#182129')
+                draw.rectangle((55, 55, 254, 274), fill='#ba185a')
+                before = np.array(image)
+                shape = before[..., 3] > 0
+                before[..., 3] = antialiased_coverage(shape)
+                before[~shape & (before[..., 3] > 0), :3] = 255
+                Image.fromarray(before).save(source)
+
+                self.cli(source)
+                self.geometry(source, 1)
+                with Image.open(source) as cleaned:
+                    after = np.array(cleaned)
+                self.assertFalse(np.all(after == cream, axis=2).any())
+                self.assertFalse(after[:44, :, 3].any())
+                np.testing.assert_array_equal(after[50:280, 50:260], before[50:280, 50:260])
+                self.assertIn('unchanged', self.cli(source).stdout)
+
     def test_polish_only_keeps_artwork_positions_when_weak_alpha_links_rims(self):
         source = self.root / 'fringe.png'
         image = Image.new('RGBA', (616, 352))
