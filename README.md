@@ -1,62 +1,94 @@
-# Sheet Cleanup build 025 — experimental regression repair
+# Sticker Sheet Cleanup
 
-This build addresses the destructive white/transparent confusion and the incorrectly accepted merged sticker counts in build 022.
+I make sticker sheets with ChatGPT and use StixCut and Liene PixCut to print and cut them. A sheet can look great on screen and still have fuzzy background pixels, uneven white borders, or two stickers joined by a stray sliver. This tool cleans up the PNG before it goes into the print-and-cut workflow.
 
-Changes:
-- Lossless existing-alpha path retains all source RGB and opaque interior pixels; trims at most 3 px from exterior contours to recover 5 px transparent clearance. It retains existing white die-cut borders rather than recreating them destructively.
-- Detects suspicious wide merged alpha components and routes them through layout-aware segmentation.
-- Layout-aware watershed supports limited perimeter shaving (up to 3 px) for closely spaced silhouettes and refuses cuts through more than 1500 deep pixels. This threshold is experimental; do not run unattended on valuable originals.
-- Fixes `KeyError: separated_components` on the layout path.
-- Adds final independent alpha-component verification and five-pixel clearance enforcement. This prevents a falsely reported success where eight stickers remain connected as four.
-- Colored ribbon contour handling remains available for uneven 4-over-3 sheets.
+> **Use at your own risk.** All of this is AI-generated, and I don’t read the code. I do look at the stickers. The robot can count to seven and still make you check where it put sticker number eight.
 
-**Use `--copy` only**. Some source sheets with extensive touching/overlap still fail closed. `psych slopocalypse fatigue 8.png` is known unresolved: it contains two large connected alpha regions spanning eight stickers; the grid watershed would cut through 13,540 deep pixels and is rejected.
+## Get started
 
-Run:
+Install Python 3.11 or newer. On macOS, open Terminal and run the commands below.
 
-    python3 sheet_cleanup.py --copy "sheet.png"
+```bash
+git clone --branch build-029-candidate https://github.com/charity/sticker-sheet-cleanup.git
+cd sticker-sheet-cleanup
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
 
-Dependencies: Python 3, Pillow, numpy, scipy, opencv-python, scikit-image.
+The examples use `build-029-candidate`, which contains the current CLI and the options documented here.
 
-The `verify_regression.py` script checks component count and clearance. Its source-interior metric only applies to source images with actual alpha; printed checkerboard images are fully opaque and cannot be compared that way.
+Run cleanup on a copy of your sheet first.
 
-## Build 024: aggressive recovery
+```bash
+.venv/bin/python sheet_cleanup.py --copy --debug "my stickers.png"
+```
 
-When an existing-alpha sheet contains merged stickers, layout segmentation now permits
-cuts through opaque interior pixels instead of refusing. Such cuts print a
-`WARNING ... POSSIBLE ARTWORK DAMAGE` with an estimated deep-pixel count.
-The source is backed up when processing in-place; use `--copy` for trial runs.
-Use `--debug` to save a JSON report. WARNING: a successful run is not proof
-that the art is intact. Inspect warned sheets, especially cuts near text.
+1. Open `my stickers-clean.png` and count the stickers. Zoom in on joins, lettering near the perimeter, and any colored artwork that runs right up to the border.
+2. If the terminal prints a review note, compare the area with the original. A warning about a split or a converted non-white rim means that area needs a visual check. The JSON report has the detailed counts.
+3. Bring the cleaned PNG into your StixCut or Liene PixCut workflow. Check the physical size and cut preview in the software you use to send the job. Print one test sheet before committing to a batch.
 
-Regression: 16/16 supplied baseline sheets processed with `--copy`, including
-`psych slopocalypse fatigue 8.png` (13,540 deep pixels flagged). The latter
-has visibly rough cut artifacts and should be inspected before printing.
-Existing checkerboard and colored-rim routes remain unchanged from build 023.
+Full cleanup removes the inferred background and produces a transparent 7:4 RGBA PNG. It keeps good white borders, smooths rough ones, and rebuilds borders when needed. It moves whole stickers to create transparent gutters without resampling the artwork. The targets are a 5-pixel white rim and a 5-pixel gutter. When a split is ambiguous, inspect the result before printing.
 
-## Build 025: OpenCV dependency fix
+## Choose the pass you need
 
-The colored-ribbon path no longer imports `cv2`. Its saturation threshold,
-connected components and closed-rim fill use NumPy and SciPy instead.
-Required packages: `Pillow numpy scipy scikit-image`.
-On macOS, install for the *same interpreter* used to run the script:
+Use one mode per run. The individual cleanup stages keep the source canvas dimensions.
 
-    python3 -m pip install Pillow numpy scipy scikit-image
+| What you want | Flag | What it does |
+| --- | --- | --- |
+| Prepare a sheet for cutting | Default or `--step all` | Runs background removal, border cleanup, separation, and layout verification. |
+| Smooth an existing white rim | `--polish-only`, `--polish`, or `--step polish` | Smooths rough exterior edges on a transparent PNG and keeps stickers in place. Rims that need more work are reported. |
+| Remove stray pale pixels | `--cleanup` or `--step cleanup` | Removes shallow pale fringe and nearby specks on an already-transparent PNG. |
+| Remove the background | `--background-only` or `--step background` | Isolates the stickers and makes the background transparent. |
+| Strip old die-cut borders | `--strip-only` or `--step strip` | Removes detected rims and nearby rim residue, leaving bare artwork. |
+| Add white die-cut borders | `--border-only` or `--step border` | Adds white outlines to the current artwork. |
+| Separate stickers | `--separate-only` or `--step separate` | Runs the separation stage on its own. |
+| Measure existing borders | `--measure-border` | Prints the approximate white rim thickness in pixels, with a range when it varies. Takes transparent PNGs and writes no files. The aliases are `--measure-borders`, `--measure`, `--check-borders`, and `--check`. |
 
-If your command is `python sheet_cleanup.py`, use `python -m pip ...`.
+```bash
+.venv/bin/python sheet_cleanup.py --polish-only --copy "my stickers.png"
+.venv/bin/python sheet_cleanup.py --measure-border "my stickers.png"
+```
 
-## Build 027 change: detached artwork fragments
+## Control the border and the cut
 
-Some illustrated stickers contain intentionally detached coins, gravel, shadows, or
-other satellite artwork. Earlier builds counted these as extra stickers and failed.
-Build 027 connects satellite components (100-~2600 pixels, within 45 pixels of a
-main silhouette) using narrow white bridges. It prints a WARNING with pixel counts
-and coordinates so the resulting edge can be reviewed. This is a deliberate
-potentially destructive repair, not a claim of pixel-perfect reconstruction.
+| Option | What it controls |
+| --- | --- |
+| `--border N` | Width of a new white rim in pixels. Default `5`, range `0–24`. Use `0` to skip adding a new rim. |
+| `--gap N` | Preferred transparent clearance between stickers in pixels. Default `5`, range `3–100`. Full cleanup can retry with a 3-pixel minimum when the preferred gap cannot fit. |
+| `--max-trim N` | Maximum old-rim removal in pixels. Default `24`, range `0–24`. Use `0` to disable detected rim stripping in that pass. |
+| `--grid CxR` | Known columns and rows for touching stickers, such as `--grid 4x2`. Use it when the layout is regular and automatic separation misses a join. |
+| `--anchors JSON` | One `[x,y]` point inside each sticker, expressed as fractions of the image width and height from the top-left corner. Use it for uneven layouts or ambiguous joins. It requires full cleanup and runs separately from `--grid`. |
 
-The exact `ribbons every tax haven 7.png` failure was reproduced and fixed.
-The resulting image has seven substantial connected stickers and passed the
-5-pixel gap verifier. Tested against 17 input sheets in the local regression set.
-Use `--copy --debug` to inspect before replacing originals.
+```bash
+.venv/bin/python sheet_cleanup.py --copy --grid 4x2 "eight stickers.png"
+.venv/bin/python sheet_cleanup.py --copy --anchors '[[0.23,0.25],[0.74,0.25],[0.50,0.72]]' "three stickers.png"
+```
 
-Build 027: final inward white rim normalization and pixel-level rim verification. Existing canvas dimensions retained. Tested on five Mario sheets.
+## Control files and reports
+
+| Option | What it does |
+| --- | --- |
+| `--copy` | Saves `name-clean.png` alongside the input. If that output exists, the command leaves it in place. |
+| `--plan` | Prints the planned operation and writes no files. |
+| `--debug` | Writes a `name-report.json` with sticker counts, border decisions, and review details. |
+| `--verbose` | Shows each stage and surfaces smaller changes during review. |
+| `--revert` | Restores the newest in-place backup for a file. Add `--plan` to see which backup would be restored. |
+| `--help` or `-h` | Prints the built-in command reference. |
+
+Pass one or more PNGs, or a directory to process its top-level PNGs. In-place cleanup saves the original bytes under `.originals/`. Backups start at `name-orig.png` and later versions use `name-orig.2.png`, `name-orig.3.png`, and so on.
+
+```bash
+.venv/bin/python sheet_cleanup.py --plan ./sheets
+.venv/bin/python sheet_cleanup.py --copy ./sheets
+.venv/bin/python sheet_cleanup.py --revert --plan "my stickers.png"
+```
+
+## Test the CLI
+
+The CLI tests create their own inputs.
+
+```bash
+.venv/bin/python -m unittest -v test_cleanup
+```
+
+The real-image regression runner uses a separate set of PNG fixtures. If you have the fixtures, place them in `regression-inputs/` and use the commands in the [regression notes](https://github.com/charity/sticker-sheet-cleanup/blob/build-029-candidate/REGRESSION.md).
