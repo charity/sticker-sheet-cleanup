@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
 
-from border_polish import new_rim_pinholes
+from border_polish import antialiased_coverage, new_rim_pinholes
 from regression import measure
 from sheet_cleanup import cleanup_review
 from silhouette import stripped_rim_residue, trim_joined_rim_residue
@@ -250,6 +250,59 @@ class CleanupTests(unittest.TestCase):
             actual = np.asarray(cleaned)
             self.assertFalse(np.all(actual == shadow, axis=2).any())
             np.testing.assert_array_equal(actual[50:148, 415:564], before[50:148, 415:564])
+
+    def test_measure_border_reports_mixed_widths_without_writing_files(self):
+        source = self.root / 'mixed.png'
+        image = Image.new('RGBA', (320, 160))
+        draw = ImageDraw.Draw(image)
+        for left, width in ((20, 4), (170, 8)):
+            draw.rectangle((left, 20, left + 119, 139), fill='white')
+            draw.rectangle((left + width, 20 + width, left + 119 - width, 139 - width),
+                           fill='#355682')
+        image.save(source)
+        bare = self.root / 'bare.png'
+        image = Image.new('RGBA', image.size)
+        ImageDraw.Draw(image).rectangle((20, 20, 139, 139), fill='#355682')
+        image.save(bare)
+        saved = {path: path.read_bytes() for path in self.root.iterdir()}
+
+        result = self.cli('--measure-border', self.root)
+        self.assertIn('mixed.png — about', result.stdout)
+        self.assertIn('most edges 4–8 px', result.stdout)
+        self.assertIn('across 2 rim(s)', result.stdout)
+        self.assertIn('bare.png — no measurable white rim', result.stdout)
+        for alias in ('--measure-borders', '--measure', '--check-borders', '--check'):
+            with self.subTest(alias=alias):
+                self.assertEqual(self.cli(alias, self.root).stdout, result.stdout)
+        self.assertEqual({path: path.read_bytes() for path in self.root.iterdir()}, saved)
+
+    def test_polishes_already_antialiased_steps_on_wide_stickers(self):
+        source = self.root / 'wide.png'
+        shape = Image.new('L', (450, 170))
+        draw = ImageDraw.Draw(shape)
+        draw.rounded_rectangle((20, 30, 429, 139), radius=40, fill=255)
+        draw.rectangle((160, 28, 175, 30), fill=255)
+        alpha = antialiased_coverage(np.asarray(shape) > 0)
+        art = Image.new('L', shape.size)
+        ImageDraw.Draw(art).rounded_rectangle((25, 35, 424, 134), radius=35, fill=255)
+        artwork = np.asarray(art) > 0
+        before = np.zeros(alpha.shape + (4,), dtype=np.uint8)
+        before[alpha > 0, :3] = 255
+        before[..., 3] = alpha
+        before[artwork] = (44, 67, 101, 255)
+        Image.fromarray(before).save(source)
+
+        self.cli('--polish', source)
+        with Image.open(source) as image:
+            polished = np.asarray(image)
+            self.assertEqual(image.size, shape.size)
+        self.assertGreater(before[28, 167, 3], 0)
+        self.assertEqual(polished[28, 167, 3], 0)
+        np.testing.assert_array_equal(polished[artwork], before[artwork])
+        self.assertEqual(ndi.label(polished[..., 3] > 0)[1], 1)
+        saved = source.read_bytes()
+        self.cli('--polish', source)
+        self.assertEqual(source.read_bytes(), saved)
 
     def test_replaces_cream_rim_and_preserves_inner_keyline(self):
         original = self.root / 'cream.png'

@@ -435,7 +435,7 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                 if finished:
                     action, reason = 'keep', 'verified smooth white exterior'
                 if action == 'keep':
-                    tile, polished = (old_tile, 0) if finished else smooth_edge(old_tile, old_artwork)
+                    tile, polished = (old_tile, 0) if finished else smooth_edge(old_tile, old_artwork, width=border)
                     if polished:
                         action, reason = 'polish', 'small irregularities in the outer white edge'
                 elif redrawn is not None:
@@ -1881,6 +1881,8 @@ def cli(argv=None):
     p.add_argument('--strip-only',action='store_true',help='Alias for --step strip')
     p.add_argument('--cleanup', action='store_true', help='Remove pale edge residue from transparent PNGs')
     p.add_argument('--polish', action='store_true', help='Smooth existing thin white borders only')
+    p.add_argument('--measure-border', '--measure-borders', '--measure', '--check-borders', '--check',
+                   action='store_true', help='Estimate white border thickness in pixels without writing files')
     p.add_argument('--border-only',action='store_true',help='Alias for --step border')
     p.add_argument('--separate-only',action='store_true',help='Alias for --step separate')
     p.add_argument('--revert',action='store_true',help='Restore newest backup from .originals and overwrite the current image')
@@ -1894,6 +1896,10 @@ def cli(argv=None):
     p.add_argument('--copy',action='store_true',help='Write -clean.png instead of replacing the input')
     p.add_argument('--debug',action='store_true',help='Write a JSON report alongside output')
     args=p.parse_args(argv)
+    if args.measure_border and (args.revert or args.copy or args.debug or args.grid or args.anchors
+                                 or args.step != 'all' or any((args.background_only, args.strip_only,
+                                     args.border_only, args.separate_only, args.cleanup, args.polish))):
+        p.error('--measure-border is a read-only mode. Use it without cleanup, revert or output options.')
     if args.revert:
         if args.copy or args.debug or args.grid or args.anchors or args.step != 'all' or any((args.background_only,args.strip_only,args.border_only,args.separate_only,args.cleanup,args.polish)):
             p.error('--revert cannot be combined with processing-stage, --grid, --copy, or --debug options')
@@ -1966,6 +1972,9 @@ def cli(argv=None):
         output=path.with_name(path.stem+'-clean.png') if args.copy else path
         stage_names=['background and sticker count','inspect, keep, polish, or redraw borders','separate and verify'] if step=='all' else [step]
         if args.plan:
+            if args.measure_border:
+                print(f'PLAN {path} — estimate white border thickness without writing files')
+                continue
             print(f'{path}:')
             for i,s in enumerate(stage_names,1):print(f'  {i}. {s}')
             if step == 'cleanup':
@@ -1987,6 +1996,17 @@ def cli(argv=None):
                 input_stat = os.fstat(stream.fileno())
                 src.load()
                 original = src.copy()
+            if args.measure_border:
+                from border_polish import estimate_white_rim
+
+                estimate = estimate_white_rim(np.asarray(original.convert('RGBA')))
+                if estimate is None:
+                    print(f'{path.name} — no measurable white rim against transparency')
+                else:
+                    low, typical, high, count = estimate
+                    spread = f' (most edges {low}–{high} px)' if low != high else ''
+                    print(f'{path.name} — about {typical} px{spread}, across {count} rim(s)')
+                continue
             def log(msg):
                 if args.verbose:print(f'[{path.name}] {msg}',flush=True)
             result,report=execute_pipeline(original,[step],args.border,args.gap,args.max_trim,grid,log,anchors=anchors)

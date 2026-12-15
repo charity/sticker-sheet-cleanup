@@ -1,6 +1,7 @@
 """Inspect and smooth the exterior of individual white die-cut borders."""
 import numpy as np
 from scipy import ndimage as ndi
+from skimage.morphology import convex_hull_image
 
 NEIGHBORS = np.ones((3, 3), dtype=bool)
 
@@ -38,15 +39,56 @@ def new_rim_pinholes(tile, source_alpha, artwork, width):
     return holes & fill[labels]
 
 
-def smooth_edge(tile, artwork, *, force=False):
+def smooth_wide_rim(tile, footprint, width):
+    """Fit a subpixel rim to broad, nearly convex stickers."""
+    if width < 3 or not footprint.any():
+        return None
+    box, = ndi.find_objects(footprint.astype(np.uint8))
+    shape = footprint[box].shape
+    short, long = sorted(shape)
+    if short < 64 or not 3 * short <= long <= 6 * short or footprint[box].mean() < .85:
+        return None
+    if convex_hull_image(footprint[box]).sum() > 1.025 * footprint.sum():
+        return None
+
+    # Anchor the contour to the artwork so repeated polishing uses the same
+    # curve. Smooth its signed distance before sampling pixel coverage.
+    pad = width + 12
+    padded = np.pad(footprint, pad)
+    distance = ndi.distance_transform_edt(~padded) - ndi.distance_transform_edt(padded)
+    distance -= .5 * np.sign(distance)
+    field = ndi.gaussian_filter(distance, min(5, width))[pad:-pad, pad:-pad]
+    alpha = np.rint(255 * np.clip(width + .5 - field, 0, 1)).astype(np.uint8)
+    changed = ~footprint & (alpha != tile[..., 3])
+    visible = tile[..., 3] > 0
+    band = ndi.binary_dilation(visible, NEIGHBORS, iterations=3)
+    band &= ~ndi.binary_erosion(visible, NEIGHBORS, iterations=3)
+    if (changed & ~band).any():
+        return None
+    if np.count_nonzero(np.abs(alpha.astype(np.int16) - tile[..., 3]) >= 32) < 8:
+        return tile, 0
+    polished = tile.copy()
+    polished[changed] = 255
+    polished[..., 3][changed] = alpha[changed]
+    polished[changed & (alpha == 0)] = 0
+    if ndi.label(polished[..., 3] > 0, NEIGHBORS)[1] != 1:
+        return None
+    return polished, int(changed.sum())
+
+
+def smooth_edge(tile, artwork, *, force=False, width=None):
     """Antialias a short-scale contour while retaining the artwork and interior holes."""
     alpha = tile[..., 3]
     silhouette = ndi.binary_fill_holes(alpha >= 128, NEIGHBORS)
     if not silhouette.any():
         return tile, 0
+    protected = ndi.binary_fill_holes(artwork, NEIGHBORS)
+    if width is not None:
+        wide = smooth_wide_rim(tile, protected, width)
+        if wide is not None:
+            return wide
     edge = ndi.binary_dilation(silhouette, NEIGHBORS, iterations=2)
     edge &= ~ndi.binary_erosion(silhouette, NEIGHBORS, iterations=2)
-    protected = ndi.binary_fill_holes(artwork, NEIGHBORS)
     exterior = edge & ~protected
     pinholes = rim_pinholes(alpha, protected)
     if not force and not pinholes.any():
@@ -102,6 +144,37 @@ def rim_widths(alpha, envelope):
     outer = ndi.binary_fill_holes(alpha >= 128, NEIGHBORS)
     contour = outer & ~ndi.binary_erosion(outer, NEIGHBORS)
     return ndi.distance_transform_cdt(~envelope, metric='chessboard')[contour]
+
+
+def estimate_white_rim(rgba):
+    """Summarize visible white rim thickness on a transparent sheet in pixels."""
+    opaque = rgba[..., 3] >= 128
+    if opaque.all() or not opaque.any():
+        return None
+    labels, _ = ndi.label(opaque, NEIGHBORS)
+    areas = np.bincount(labels.ravel())
+    minimum = max(36, round(.005 * areas[1:].max()))
+    samples = []
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        if areas[index] < minimum:
+            continue
+        member = labels[box] == index
+        rgb = rgba[box][..., :3]
+        low, chroma = rgb.min(axis=2), np.ptp(rgb, axis=2)
+        white = (low >= 240) & (chroma <= 9)
+        # Small discolored spots in an older rim are not the artwork edge.
+        ink = ndi.binary_opening(member & ~white, NEIGHBORS)
+        if not ink.any():
+            continue
+        exterior = member & ~ndi.binary_erosion(ndi.binary_fill_holes(member, NEIGHBORS))
+        rim = exterior & (low >= 225) & (chroma <= 14)
+        if (exterior & white).sum() < .15 * exterior.sum():
+            continue
+        samples.append(ndi.distance_transform_edt(~ink)[rim])
+    if not samples:
+        return None
+    low, typical, high = np.percentile(np.concatenate(samples), [10, 50, 90])
+    return round(low), round(typical), round(high), len(samples)
 
 
 def redraw_existing_contour(tile, artwork, width):
@@ -182,7 +255,7 @@ def polish_sheet(rgba, width, gap, max_trim):
         if finished:
             action, reason = 'keep', 'verified smooth white exterior'
         elif action == 'keep':
-            candidate, polished = smooth_edge(tile, artwork)
+            candidate, polished = smooth_edge(tile, artwork, width=width)
             if polished:
                 others = (result[region][..., 3] > 0) & ~member
                 blocked = ndi.binary_dilation(others, NEIGHBORS, iterations=gap)
