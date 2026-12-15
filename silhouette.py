@@ -947,6 +947,14 @@ def attach_fragments(rgba, mask, owners, background, guided=False):
         separation = distances[y, x]
         if separation > limit:
             continue
+        if from_alpha and not guided:
+            pixels = rgba[region][fragment]
+            washed_out = (pixels[:, :3].min(axis=1) >= 200) & (np.ptp(pixels[:, :3], axis=1) <= 50)
+            narrow = min(fragment.shape) <= 4
+            small = len(pixels) < 36
+            if washed_out.mean() >= .85 and ((separation >= 8 and (narrow or small))
+                                              or np.median(pixels[:, 3]) < 180):
+                continue
         if not from_alpha and separation > 10:
             rgb = rgba[region][..., :3][fragment]
             evidence = (rgb.max(axis=1) < 187) | (np.ptp(rgb, axis=1) > 20)
@@ -1106,6 +1114,56 @@ def strip_white_rim_over_dark_keyline(rgb, mask, width, core):
     return candidate
 
 
+def strip_layered_rim(rgba, mask, width):
+    """Recover the artwork inside a pale rim with an extra outline or burrs."""
+    if width < 6:
+        return mask
+    from border_polish import rim_widths
+
+    rgb, alpha = rgba[..., :3], rgba[..., 3]
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    chroma = high - low
+    pale = (low >= 210) & (chroma <= 45)
+    # The inner pale band isolates the ink line from the broad sticker body.
+    # Opening breaks thin contacts before picking the body.
+    ink = np.pad(mask & ~pale, 2)
+    labels, count = ndi.label(ndi.binary_opening(ink, EIGHT), EIGHT)
+    if not count:
+        return mask
+    areas = np.bincount(labels.ravel())
+    body = ndi.binary_fill_holes(labels == areas[1:].argmax() + 1, EIGHT)
+    core = mask & ndi.binary_fill_holes(ndi.binary_dilation(body, EIGHT) & ink, EIGHT)[2:-2, 2:-2]
+    if core.sum() < .84 * mask.sum() or ndi.label(core, EIGHT)[1] != 1:
+        return mask
+    edge = core & ~ndi.binary_erosion(core, EIGHT)
+    if np.count_nonzero(edge & (high < 180)) < .40 * edge.sum():
+        return mask
+    distance = ndi.distance_transform_edt(~core)
+    if width < 24 and (mask & (distance > width)).any():
+        return mask
+    collar = (distance > 0) & (distance <= 2)
+    if np.count_nonzero(collar & pale & (alpha >= 32)) < .90 * collar.sum():
+        return mask
+    solid = mask & ~core & (alpha >= 192)
+    if not solid.any() or pale[solid].mean() < .74:
+        return mask
+    if np.count_nonzero(solid & (chroma > 45)) > .025 * edge.sum():
+        return mask
+    widths = rim_widths(np.pad(np.where(mask, alpha, 0), 1), np.pad(core, 1))
+    if not len(widths):
+        return mask
+    typical_width, broad_width = np.percentile(widths, [50, 95])
+    if typical_width > width:
+        return mask
+    extra_ink = solid & (high < 210) & (distance >= 3)
+    # An interior pale band plus exterior ink identifies the extra outline.
+    # A mostly pale tail can also extend beyond an otherwise ordinary rim.
+    uneven = broad_width > max(10, typical_width + 4)
+    if np.count_nonzero(extra_ink) < .14 * edge.sum() and not uneven:
+        return mask
+    return core
+
+
 def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False,
                      detect_tinted=False):
     """Find existing die-cut material separately for each sticker."""
@@ -1124,12 +1182,17 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
             join_residue_pixels = 0
             tinted_rim_pixels = 0
             off_white_rim_pixels = 0
+            layered_rim_pixels = 0
             for component, region in enumerate(ndi.find_objects(labels), 1):
                 original = labels[region] == component
                 pixels = rgba[box][region]
                 rgb = pixels[..., :3]
                 core = strip_white_rim(rgb, original, width)
-                if detect_tinted:
+                layered = strip_layered_rim(pixels, original, width) if detect_tinted else original
+                if layered is not original:
+                    layered_rim_pixels += int((original & ~layered).sum())
+                    core = layered
+                elif detect_tinted:
                     extended = strip_white_rim_over_dark_keyline(rgb, original, width, core)
                     if extended is not core:
                         off_white_rim_pixels += int((core & ~extended).sum())
@@ -1162,6 +1225,8 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                     replacement['tinted_rim_pixels'] = tinted_rim_pixels
                 if off_white_rim_pixels:
                     replacement['off_white_rim_pixels'] = off_white_rim_pixels
+                if layered_rim_pixels:
+                    replacement['layered_rim_pixels'] = layered_rim_pixels
                 replaced.append(replacement)
         # A warm line under an existing white rim can be intentional artwork.
         # A repeated second border across the sheet is stronger evidence.

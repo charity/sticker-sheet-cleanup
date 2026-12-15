@@ -366,11 +366,12 @@ def valid_spacing(owners, gap=5):
 
 def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             logo_inches=.5, logo_corner='bottom-left', pieces=None, reuse_borders=False,
-            redraw_source_contours=False, replace_tinted_rims=(), replace_off_white_rims=()):
+            redraw_source_contours=False, replace_tinted_rims=(), source_rim_reasons=None):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
     from border_polish import (has_finished_rim, inspect_border, new_rim_pinholes,
                               redraw_existing_contour, smooth_edge)
 
+    source_rim_reasons = source_rim_reasons or {}
     if gap < 3:
         raise ValueError('gap must be at least 3 pixels')
     if logo_size is not None and logo_size < 8:
@@ -414,9 +415,9 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         polished = 0
         offset_x = offset_y = padding
         source_contour_used = False
-        if i in replace_off_white_rims:
-            reason = 'off-white rim over a dark keyline'
-        if reuse_borders and border and i not in replace_tinted_rims and i not in replace_off_white_rims:
+        reason = source_rim_reasons.get(i, reason)
+        if (reuse_borders and border and i not in replace_tinted_rims
+                and i not in source_rim_reasons):
             for source_labels, source_boxes, retained_by_component in source_components:
                 ids = np.unique(source_labels[slices][local])
                 if len(ids) != 1 or not ids[0] or retained_by_component[ids[0]] != local.sum():
@@ -1809,14 +1810,19 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
                                       len(details['replaced_white_borders']) == details['sticker_count'])
             tinted_rims = {rim['source_label'] for rim in details['replaced_white_borders']
                            if rim.get('tinted_rim_pixels')}
-            off_white_rims = {rim['source_label'] for rim in details['replaced_white_borders']
-                              if rim.get('off_white_rim_pixels')}
+            source_rim_reasons = {
+                rim['source_label']: reason
+                for rim in details['replaced_white_borders']
+                for key, reason in (('off_white_rim_pixels', 'off-white rim over a dark keyline'),
+                                    ('layered_rim_pixels', 'layered or uneven exterior rim'))
+                if rim.get(key)
+            }
             try:
                 rendered, layout = arrange(rgba, core, border=border, gap=gap, pieces=pieces,
                                            reuse_borders=reuse_borders,
                                            redraw_source_contours=redraw_source_contours,
                                            replace_tinted_rims=tinted_rims,
-                                           replace_off_white_rims=off_white_rims)
+                                           source_rim_reasons=source_rim_reasons)
             except ReviewRequired:
                 if gap == 3:
                     raise
@@ -1825,7 +1831,7 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
                                            reuse_borders=reuse_borders,
                                            redraw_source_contours=redraw_source_contours,
                                            replace_tinted_rims=tinted_rims,
-                                           replace_off_white_rims=off_white_rims)
+                                           source_rim_reasons=source_rim_reasons)
             details.update(layout)
             redrawn = {item['source_label'] for item in layout['border_actions'] if item['action'] in ('redraw', 'none')}
             details['replaced_white_borders'] = [rim for rim in details['replaced_white_borders']

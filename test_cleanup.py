@@ -605,6 +605,31 @@ class CleanupTests(unittest.TestCase):
                 self.assertEqual(after[41, 150, 3], 0)
                 self.assertIn('unchanged', self.cli(source).stdout)
 
+    def test_replaces_white_dark_white_rim_and_attached_tail(self):
+        source = self.root / 'layered.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        exterior_ink = (82, 82, 82, 255)
+        draw.ellipse((40, 35, 315, 310), fill='white')
+        draw.line(((266, 70), (304, 57), (348, 47), (400, 45)), fill='white', width=5)
+        draw.ellipse((44, 39, 311, 306), fill=exterior_ink)
+        draw.ellipse((45, 40, 310, 305), fill=(249, 242, 226, 255))
+        draw.ellipse((50, 45, 305, 300), fill='#16141a')
+        draw.ellipse((55, 50, 300, 295), fill='#7b198b')
+        draw.ellipse((126, 104, 224, 215), fill=IVORY)
+        image.save(source)
+
+        self.cli('--debug', source)
+        self.geometry(source, 1)
+        with Image.open(source) as cleaned:
+            after = np.array(cleaned)
+        self.assertFalse(np.all(after == exterior_ink, axis=2).any())
+        self.assertFalse(after[:, 325:, 3].any())
+        np.testing.assert_array_equal(after[85:255, 103:251], np.asarray(image)[85:255, 103:251])
+        details = json.loads(source.with_name('layered-report.json').read_text())['stages'][-1]['details']
+        self.assertGreater(details['replaced_white_borders'][0]['layered_rim_pixels'], 0)
+        self.assertIn('unchanged', self.cli(source).stdout)
+
     def test_polish_only_keeps_artwork_positions_when_weak_alpha_links_rims(self):
         source = self.root / 'fringe.png'
         image = Image.new('RGBA', (616, 352))
@@ -689,7 +714,10 @@ class CleanupTests(unittest.TestCase):
         with Image.open(original) as opened:
             source = opened.copy()
         dot = (250, 88, 30, 255)
-        ImageDraw.Draw(source).rectangle((56, 147, 63, 154), fill=dot)
+        draw = ImageDraw.Draw(source)
+        draw.rectangle((56, 147, 63, 154), fill=dot)
+        scrap = (243, 240, 232, 234)
+        draw.line((80, 156, 136, 156), fill=scrap)
         source.save(original)
         result = self.cli('--copy', original)
         self.assertEqual(result.stdout, 'OK detached.png\n')
@@ -698,6 +726,7 @@ class CleanupTests(unittest.TestCase):
         self.geometry(output, 3)
         data = np.asarray(Image.open(output).convert('RGBA'))
         self.assertEqual(np.count_nonzero(np.all(data == dot, axis=-1)), 64)
+        self.assertFalse(np.all(data == scrap, axis=-1).any())
 
 
 if __name__ == '__main__':
