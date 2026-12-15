@@ -598,6 +598,26 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(after[180, 300, 3], 0)
         self.assertEqual(ndi.label(after[..., 3] > 0)[1], 2)
 
+    def test_full_cleanup_splits_two_full_size_stickers_with_a_narrow_join(self):
+        source = self.root / 'joined-pair.png'
+        image = Image.new('RGBA', (896, 512))
+        draw = ImageDraw.Draw(image)
+        colors = ('#206772', '#481d71')
+        for y in (45, 270):
+            for index, x in enumerate((45, 223, 445, 667)):
+                draw.rounded_rectangle((x, y, x + 175, y + 165), radius=12, fill='white')
+                draw.rounded_rectangle((x + 5, y + 5, x + 170, y + 160), radius=7, fill=colors[index % 2])
+        draw.rectangle((220, 110, 223, 141), fill='white')
+        image.save(source)
+
+        self.cli('--copy', '--debug', source)
+        self.geometry(source.with_name('joined-pair-clean.png'), 8, border=4)
+        report = json.loads(source.with_name('joined-pair-report.json').read_text())
+        details = report['stages'][-1]['details']
+        self.assertGreater(details['separation_seam_pixels'], 0)
+        self.assertEqual(details['separation_artwork_pixels'], 0)
+        self.assertTrue(details['retained_artwork_rgba_preserved'])
+
     def test_full_cleanup_accepts_one_sticker_that_spans_the_canvas(self):
         for mode in ('RGB', 'RGBA'):
             with self.subTest(mode=mode):

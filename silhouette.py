@@ -644,6 +644,33 @@ def has_bordered_plate(rgba, labels, index, box):
     return core is not piece and core.mean() >= .60
 
 
+def has_narrow_join(rgba, labels, index, box, seeds, seam, typical):
+    """Check for two full-size bodies joined over a short part of their sides."""
+    member = labels[box] == index
+    local = np.where(member, seeds[box], 0)
+    ids, areas = np.unique(local[local > 0], return_counts=True)
+    if len(ids) != 2 or areas.min() < .60 * typical or areas.min() < .65 * areas.max():
+        return False
+    bodies = [np.nonzero(local == seed) for seed in ids]
+    join = seam[box] & member
+    if not join.any():
+        return False
+    # The body rectangles can overlap slightly. Their shared side must be
+    # long relative to the portions actually touching across the cut.
+    for axis in (0, 1):
+        first, second = sorted((points[axis].min(), points[axis].max() + 1) for points in bodies)
+        cross = [points[1 - axis] for points in bodies]
+        shared = min(p.max() for p in cross) - max(p.min() for p in cross) + 1
+        shorter = min(np.ptp(p) + 1 for p in cross)
+        if (first[1] - second[0] <= .08 * min(first[1] - first[0], second[1] - second[0])
+                and shared >= .70 * shorter
+                and np.count_nonzero(join.any(axis=axis)) <= .30 * shared):
+            rgb = rgba[box][..., :3][join]
+            ink = (rgb.min(axis=1) < 191) | (np.ptp(rgb, axis=1) > 64)
+            return ink.mean() <= .10
+    return False
+
+
 def recover_open_ribbons(mask, rgb):
     """Recover paper and artwork inside a colored ribbon with an open end."""
     from PIL import Image, ImageDraw
@@ -727,16 +754,41 @@ def find_silhouettes(rgba, grid=None):
     split_done = ((recovered and expected in (None, baseline_count)) or
                   (expected is None and background == 'source_alpha'
                    and has_independent_bordered_artwork(rgba, labels, main_ids)))
+    oversized = main_ids[sizes[main_ids] >= 1.65 * median] if expected is None and not recovered else []
     irregular = sizes[main_ids].max() > median * 1.45 or sizes[main_ids].min() < median * .43
     spans_layout = any(any((side.stop - side.start) > .75 * extent
                            for side, extent in zip(boxes[index - 1], mask.shape))
                        for index in main_ids)
     search_splits = baseline_count < 4 or irregular or spans_layout or len(ids) > baseline_count or expected
-    if not split_done and (search_splits or background == 'source_alpha'):
+    if len(oversized) or (not split_done and (search_splits or background == 'source_alpha')):
         minimum = max(36, round(mask.size * (.019 if search_splits else .012)))
         options = artwork_seeds(rgba, mask, minimum)
         n_votes = [int(seeds.max()) for seeds, _ in options]
         options.sort(key=lambda item: (n_votes.count(int(item[0].max())), item[1]), reverse=True)
+        best_join = None
+        for seeds, coverage in options if len(oversized) else ():
+            proposed = seeds.max()
+            if (proposed <= baseline_count or coverage <= primary.sum() * .64
+                    or (background == 'source_alpha' and proposed != baseline_count + 1)):
+                continue
+            try:
+                candidate, candidate_seam = cut_with_markers(primary, distance, np.where(primary, seeds, 0))
+            except ValueError:
+                continue
+            confirmed = sum(has_narrow_join(rgba, labels, index, boxes[index - 1], seeds, candidate_seam, median)
+                            for index in oversized)
+            if confirmed == proposed - baseline_count and (best_join is None or confirmed > best_join[0]):
+                best_join = confirmed, seeds, candidate, candidate_seam
+        if best_join is not None:
+            _, seeds, candidate, candidate_seam = best_join
+            if background == 'source_alpha':
+                primary, seam = candidate, candidate_seam
+            else:
+                primary = seeds > 0
+                inferred_split = True
+            split_done = True
+        if split_done:
+            options = []
         for seeds, coverage in options:
             n = int(seeds.max())
             if expected is not None and n != expected:

@@ -50,15 +50,22 @@ def smooth_wide_rim(tile, footprint, width):
         return None
     if convex_hull_image(footprint[box]).sum() > 1.025 * footprint.sum():
         return None
+    return fit_white_outline(tile, footprint, width, min(5, width))
 
-    # Anchor the contour to the artwork so repeated polishing uses the same
-    # curve. Smooth its signed distance before sampling pixel coverage.
-    pad = width + 12
-    padded = np.pad(footprint, pad)
+
+def signed_edge_distance(shape, pad=12):
+    padded = np.pad(shape, pad)
     distance = ndi.distance_transform_edt(~padded) - ndi.distance_transform_edt(padded)
-    distance -= .5 * np.sign(distance)
-    field = ndi.gaussian_filter(distance, min(5, width))[pad:-pad, pad:-pad]
+    return distance - .5 * np.sign(distance)
+
+
+def fit_white_outline(tile, footprint, width, scale, canonical=False):
+    # Anchor the contour to artwork so repeated polishing uses the same curve.
+    pad = int(np.ceil(width)) + 12
+    field = ndi.gaussian_filter(signed_edge_distance(footprint, pad), scale)[pad:-pad, pad:-pad]
     alpha = np.rint(255 * np.clip(width + .5 - field, 0, 1)).astype(np.uint8)
+    if canonical:
+        alpha = antialiased_coverage(alpha >= 128)
     changed = ~footprint & (alpha != tile[..., 3])
     visible = tile[..., 3] > 0
     band = ndi.binary_dilation(visible, NEIGHBORS, iterations=3)
@@ -76,7 +83,20 @@ def smooth_wide_rim(tile, footprint, width):
     return polished, int(changed.sum())
 
 
-def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6):
+def smooth_rough_rim(tile, footprint, silhouette, width):
+    """Remove visible steps from an existing antialiased outer contour."""
+    if width < 3:
+        return None
+    pad = 12
+    distance = signed_edge_distance(silhouette, pad)
+    smoothed = ndi.gaussian_filter(distance, 2.7)[pad:-pad, pad:-pad]
+    edge = distance[pad:-pad, pad:-pad]
+    if np.count_nonzero((np.abs(edge) <= 1.5) & (np.abs(edge - smoothed) >= .60)) < 12:
+        return None
+    return fit_white_outline(tile, footprint, width + .5, 3.2, canonical=True)
+
+
+def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6, polish_rough=False):
     """Antialias a short-scale contour while retaining the artwork and interior holes."""
     alpha = tile[..., 3]
     silhouette = ndi.binary_fill_holes(alpha >= 128, NEIGHBORS)
@@ -94,6 +114,10 @@ def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6):
     if not force and not pinholes.any():
         canonical = antialiased_coverage(silhouette)
         if np.array_equal(alpha[exterior], canonical[exterior]):
+            if polish_rough and width is not None:
+                fitted = smooth_rough_rim(tile, protected, silhouette, width)
+                if fitted is not None:
+                    return fitted
             return tile, 0
     coverage = ndi.gaussian_filter(silhouette.astype(np.float32), scale, mode='constant')
     smooth_shape = np.where(exterior, coverage >= .5, silhouette)
@@ -311,7 +335,7 @@ def polish_sheet(rgba, width, gap, max_trim):
         if finished:
             action, reason = 'keep', 'verified smooth white exterior'
         elif action == 'keep':
-            candidate, polished = smooth_edge(tile, artwork, width=width)
+            candidate, polished = smooth_edge(tile, artwork, width=width, polish_rough=True)
             if polished:
                 others = (result[region][..., 3] > 0) & ~member
                 blocked = ndi.binary_dilation(others, NEIGHBORS, iterations=gap)
