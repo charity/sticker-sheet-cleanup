@@ -551,6 +551,33 @@ class CleanupTests(unittest.TestCase):
         with Image.open(output) as cleaned:
             self.assertFalse(np.all(np.asarray(cleaned) == tint, axis=2).any())
 
+    def test_full_cleanup_finds_a_second_rim_on_some_stickers(self):
+        source = self.root / 'mixed-rims.png'
+        image = Image.new('RGBA', (896, 512))
+        draw = ImageDraw.Draw(image)
+        tint = (249, 239, 225, 255)
+        ribbon = (178, 80, 116, 255)
+        positions = ((15, 25), (235, 25), (455, 25), (675, 25),
+                     (100, 280), (340, 280), (580, 280))
+        for index, (x, y) in enumerate(positions):
+            draw.rectangle((x, y, x + 190, y + 190), fill='white')
+            if index < 3:
+                draw.rectangle((x + 5, y + 5, x + 185, y + 185), fill=tint)
+                draw.rectangle((x + 13, y + 13, x + 177, y + 177), fill=ribbon)
+                draw.rectangle((x + 36, y + 36, x + 154, y + 154), fill='#1d5678')
+            else:
+                draw.rectangle((x + 5, y + 5, x + 185, y + 185), fill='#1d5678')
+        image.save(source)
+
+        result = self.cli('--copy', source)
+        self.assertIn('non-white die-cut borders on 3 sticker(s)', result.stderr)
+        with Image.open(source.with_name('mixed-rims-clean.png')) as cleaned:
+            before, after = np.asarray(image), np.asarray(cleaned)
+            self.assertFalse(np.all(after == tint, axis=2).any())
+            mask = np.all(before == ribbon, axis=2)
+            np.testing.assert_array_equal(after[mask], before[mask])
+            self.assertEqual(ndi.label(after[..., 3] > 0)[1], 7)
+
     def test_polish_only_keeps_artwork_positions_when_weak_alpha_links_rims(self):
         source = self.root / 'fringe.png'
         image = Image.new('RGBA', (616, 352))

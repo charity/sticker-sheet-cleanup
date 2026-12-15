@@ -264,7 +264,7 @@ def _strip_rim_mask(white, mask, width, ornaments=None):
     return mask
 
 
-def strip_tinted_rim(rgba, mask, width):
+def strip_tinted_rim(rgba, mask, width, white_core):
     """Find a warm exterior cut band without treating saturated ribbons as rim."""
     rgb = rgba[..., :3]
     low, high = rgb.min(axis=2), rgb.max(axis=2)
@@ -272,18 +272,42 @@ def strip_tinted_rim(rgba, mask, width):
     strong = (rgba[..., 3] >= 210) & ((low < 175) | (chroma > 70))
     warm = ((rgb[..., 0].astype(np.int16) - rgb[..., 2] >= 12) &
             (low >= 188) & (high >= 230) & (chroma <= 66))
-    for minimum, maximum_chroma in ((188, 66), (217, 40)):
+    candidates = ((mask, 188, 66), (mask, 217, 40),
+                  (white_core, 225, 32), (white_core, 229, 32))
+    for base, minimum, maximum_chroma in candidates:
         pale = (low >= minimum) & (high >= 230) & (chroma <= maximum_chroma)
-        core = _strip_rim_mask(pale, mask, width)
-        rim = mask & ~core
+        core = _strip_rim_mask(pale, base, width)
+        if (core & ~white_core).any():
+            continue
+        rim = white_core & ~core
         if not rim.any() or warm[rim].mean() < .35 or strong[rim].mean() > .012:
+            continue
+        collar = ndi.binary_dilation(np.pad(core, 1), EIGHT)[1:-1, 1:-1] & ~core
+        if np.count_nonzero(collar & rim & warm) < .40 * collar.sum():
             continue
         if minimum == 188:
             inner_edge = core & ~ndi.binary_erosion(core, EIGHT)
             if strong[inner_edge].mean() < .55:
                 continue
+        elif minimum >= 225:
+            # Measure the cut from the smooth exterior. Following the color
+            # boundary directly can cut a notch through matching cream paper.
+            pad = 10
+            padded = np.pad(white_core, pad)
+            depth = ndi.distance_transform_edt(padded) - ndi.distance_transform_edt(~padded)
+            field = ndi.gaussian_filter(depth, 3)[pad:-pad, pad:-pad]
+            inner_edge = core & ~ndi.binary_erosion(core, EIGHT)
+            limit = min(width, np.median(field[inner_edge]))
+            ink = ndi.binary_dilation(ndi.binary_opening(white_core & strong, EIGHT), EIGHT)
+            supported = core & ~pale & (field >= limit - 1)
+            bounded = white_core & ((field >= limit) | ink | supported)
+            erased = white_core & ~bounded
+            if ((erased & strong).any() or not erased.any() or warm[erased].mean() < .70
+                    or ndi.label(bounded, EIGHT)[1] != 1):
+                continue
+            core = bounded
         return core
-    return mask
+    return white_core
 
 
 def strip_baked_paper_rim(rgb, mask, width, background):
@@ -1007,8 +1031,8 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                 rgb = pixels[..., :3]
                 core = strip_white_rim(rgb, original, width)
                 if detect_tinted:
-                    tinted = strip_tinted_rim(pixels, original, width)
-                    if tinted is not original and not (tinted & ~core).any():
+                    tinted = strip_tinted_rim(pixels, original, width, core)
+                    if tinted is not core:
                         extra = core & ~tinted
                         if core is original:
                             tinted_rim_pixels += int(extra.sum())
@@ -1036,7 +1060,7 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                 replaced.append(replacement)
         # A warm line under an existing white rim can be intentional artwork.
         # A repeated second border across the sheet is stronger evidence.
-        if len(under_white) >= max(1, (len(boxes) + 1) // 2):
+        if len(under_white) >= max(1, (2 * len(boxes) + 4) // 5):
             for replacement in replaced:
                 index = replacement['source_label']
                 for region, extra in under_white.get(index, ()):
