@@ -487,7 +487,11 @@ def separation_details(rgba, seam, distance):
         clearance = ndi.distance_transform_edt(~ink)[local]
         colors = rgb[local]
         white = np.all((colors.min(axis=1) >= 235) & (np.ptp(colors, axis=1) <= 14))
-        if (white and clearance.min() >= 3) or (clearance.min() >= 5 and np.median(clearance) >= 7):
+        solid_seam = local & opaque
+        pale_interior = solid_seam.any() and pale[solid_seam].all()
+        closest = clearance.min()
+        if ((white and closest >= 3) or (pale_interior and closest >= 4)
+                or (closest >= 5 and np.median(clearance) >= 7)):
             remaining[box][local] = False
 
     rgb = rgba[..., :3][remaining]
@@ -557,6 +561,16 @@ def has_independent_bordered_artwork(rgba, labels, ids):
     return True
 
 
+def has_bordered_plate(rgba, labels, index, box):
+    """Recognize a small, solid nameplate with its own die-cut rim."""
+    short, long = sorted(side.stop - side.start for side in box)
+    if short < .07 * min(labels.shape) or long < 2 * short:
+        return False
+    piece = labels[box] == index
+    core = strip_white_rim(rgba[box][..., :3], piece, 24)
+    return core is not piece and core.mean() >= .60
+
+
 def recover_open_ribbons(mask, rgb):
     """Recover paper and artwork inside a colored ribbon with an open end."""
     from PIL import Image, ImageDraw
@@ -624,6 +638,12 @@ def find_silhouettes(rgba, grid=None):
     # counted independently when grouped with substantially larger bodies.
     typical = np.median(np.sort(sizes[ids])[-5:])
     main_ids = ids[sizes[ids] >= max(floor, typical * .23)]
+    boxes = ndi.find_objects(labels)
+    if background == 'source_alpha':
+        plates = [index for index in ids if typical * .12 <= sizes[index] < typical * .23
+                  and has_bordered_plate(rgba, labels, index, boxes[index - 1])]
+        if plates:
+            main_ids = np.sort(np.concatenate((main_ids, plates)))
     median = np.median(sizes[main_ids])
     primary = np.isin(labels, main_ids)
     distance = ndi.distance_transform_edt(primary).astype(np.float32)
@@ -634,13 +654,13 @@ def find_silhouettes(rgba, grid=None):
     split_done = ((recovered and expected in (None, baseline_count)) or
                   (expected is None and background == 'source_alpha'
                    and has_independent_bordered_artwork(rgba, labels, main_ids)))
-    minimum = max(36, round(mask.size * .019))
     irregular = sizes[main_ids].max() > median * 1.45 or sizes[main_ids].min() < median * .43
-    boxes = ndi.find_objects(labels)
     spans_layout = any(any((side.stop - side.start) > .75 * extent
                            for side, extent in zip(boxes[index - 1], mask.shape))
                        for index in main_ids)
-    if not split_done and (baseline_count < 4 or irregular or spans_layout or len(ids) > baseline_count or expected):
+    search_splits = baseline_count < 4 or irregular or spans_layout or len(ids) > baseline_count or expected
+    if not split_done and (search_splits or background == 'source_alpha'):
+        minimum = max(36, round(mask.size * (.019 if search_splits else .012)))
         options = artwork_seeds(rgba, mask, minimum)
         n_votes = [int(seeds.max()) for seeds, _ in options]
         options.sort(key=lambda item: (n_votes.count(int(item[0].max())), item[1]), reverse=True)
@@ -665,9 +685,25 @@ def find_silhouettes(rgba, grid=None):
                 if len(np.unique(labels[primary & (seeds > 0)])) < baseline_count:
                     continue
                 try:
-                    primary, seam = cut_with_markers(primary, distance, np.where(primary, seeds, 0))
+                    candidate, candidate_seam = cut_with_markers(primary, distance, np.where(primary, seeds, 0))
                 except ValueError:
                     continue
+                if not search_splits:
+                    # A title plate can touch a full-size sticker while their
+                    # combined bounding box still looks like one ordinary tile.
+                    if n != baseline_count + 1:
+                        continue
+                    parts, _ = ndi.label(candidate, EIGHT)
+                    part_sizes = np.bincount(parts.ravel())
+                    found_plate = any(typical * .12 <= part_sizes[index] < typical * .30
+                                      and has_bordered_plate(rgba, parts, index, box)
+                                      for index, box in enumerate(ndi.find_objects(parts), 1))
+                    if not found_plate or not has_independent_bordered_artwork(rgba, parts, range(1, n + 1)):
+                        continue
+                    cut_details = separation_details(rgba, candidate_seam, distance)
+                    if cut_details['separation_artwork_pixels'] > .05 * cut_details['separation_seam_pixels']:
+                        continue
+                primary, seam = candidate, candidate_seam
                 split_done = True
                 break
 

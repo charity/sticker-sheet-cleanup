@@ -506,6 +506,29 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(original.read_bytes(), before)
         self.assertFalse((self.root / '.originals').exists())
 
+    def test_keeps_small_bordered_plates_as_independent_stickers(self):
+        for touching in (False, True):
+            with self.subTest(touching=touching):
+                source = self.root / f'plate-{touching}.png'
+                image = Image.new('RGBA', (896, 512))
+                draw = ImageDraw.Draw(image)
+                plate = (51, 49, 218, 104)
+                shapes = ((25, 116, 242, 280), (322, 70, 549, 270), (621, 70, 850, 270),
+                          (145, 304, 380, 482), (480, 304, 715, 482), plate)
+                for x, y, right, bottom in shapes:
+                    draw.rounded_rectangle((x, y, right, bottom), 12, fill='white')
+                    draw.rounded_rectangle((x + 5, y + 5, right - 5, bottom - 5), 7, fill='#354c8f')
+                if touching:
+                    draw.rectangle((102, 104, 166, 116), fill='white')
+                image.save(source)
+
+                self.cli('--copy', '--debug', source)
+                self.geometry(source.with_name(f'{source.stem}-clean.png'), 6, border=4)
+                report = json.loads(source.with_name(f'{source.stem}-report.json').read_text())
+                details = report['stages'][-1]['details']
+                self.assertEqual(details['bridge_pixels'], 0)
+                self.assertTrue(details['retained_artwork_rgba_preserved'])
+
     def test_preserves_detached_alpha_artwork(self):
         original = self.root / 'detached.png'
         self.draw_sheet(original)
