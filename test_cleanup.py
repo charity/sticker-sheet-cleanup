@@ -681,6 +681,28 @@ class CleanupTests(unittest.TestCase):
         np.testing.assert_array_equal(actual, expected)
         self.assertIn('unchanged', self.cli('--strip-only', source).stdout)
 
+    def test_full_cleanup_replaces_cream_rim_around_a_colored_ribbon(self):
+        source = self.root / 'ribbon-rim.png'
+        image = Image.new('RGBA', (896, 512))
+        draw = ImageDraw.Draw(image)
+        cream = (249, 235, 215, 255)
+        draw.rectangle((38, 38, 535, 448), fill='white')
+        draw.rectangle((43, 43, 530, 443), fill='#aaa098')
+        draw.rectangle((44, 44, 529, 442), fill=cream)
+        draw.rectangle((54, 54, 519, 432), fill='#ce3564')
+        draw.rectangle((54, 133, 311, 233), fill=cream)
+        image.save(source)
+
+        self.cli('--debug', source)
+        self.geometry(source, 1)
+        report = json.loads(source.with_name('ribbon-rim-report.json').read_text())
+        rim, = report['stages'][-1]['details']['replaced_white_borders']
+        self.assertGreater(rim['tinted_rim_pixels'], 10_000)
+        with Image.open(source) as cleaned:
+            np.testing.assert_array_equal(np.asarray(cleaned)[55:432, 57:519],
+                                          np.asarray(image)[55:432, 57:519])
+        self.assertIn('unchanged', self.cli(source).stdout)
+
     def test_polish_only_keeps_artwork_positions_when_weak_alpha_links_rims(self):
         source = self.root / 'fringe.png'
         image = Image.new('RGBA', (616, 352))

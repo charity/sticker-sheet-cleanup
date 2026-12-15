@@ -1184,6 +1184,67 @@ def strip_layered_rim(rgba, mask, width, *, warm_paper=False):
     return core, cream
 
 
+def strip_even_cream_rim(rgba, mask, width):
+    """Trace a cream cut band where a colored ribbon meets the artwork edge."""
+    if width < 7:
+        return mask
+    rgb, alpha = rgba[..., :3], rgba[..., 3]
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    chroma = high - low
+    warm = (low >= 188) & (high >= 230) & (chroma <= 66)
+    warm &= rgb[..., 0].astype(np.int16) - rgb[..., 2] >= 12
+    pad = 2
+    outline = np.pad(mask, pad)
+    exterior = outline & ~ndi.binary_erosion(outline, EIGHT)
+    strong = mask & (alpha >= 175) & ((low < 176) | (chroma >= 70))
+    ink = ndi.binary_opening(np.pad(strong, pad), EIGHT, iterations=2)
+    if not ink.any():
+        return mask
+    body = ndi.binary_fill_holes(ink, EIGHT)
+    distance = ndi.distance_transform_edt(~body)
+    shallow, typical, deep = np.percentile(distance[exterior], [15, 50, 85])
+    if not 7 <= typical <= width or shallow < .78 * typical or deep > 1.35 * typical:
+        return mask
+
+    # Use the measured inset where the cream artwork meets identical paper.
+    # Keep the broad printed detail even where it crosses the inset.
+    depth = ndi.distance_transform_edt(outline)
+    limit = min(width, round(typical + .5))
+    inset = ndi.gaussian_filter(depth, 1)
+    candidate = outline & ((inset > limit) | (distance <= 1.7))
+    labels, _ = ndi.label(candidate, EIGHT)
+    sizes = np.bincount(labels.ravel())
+    if len(sizes) == 1:
+        return mask
+    kept = labels == sizes[1:].argmax() + 1
+    if (ink & ~kept).any() or kept.sum() < .84 * mask.sum():
+        return mask
+    core = kept[pad:-pad, pad:-pad]
+    removed = mask & ~core
+    solid = removed & (alpha >= 192)
+    if not solid.any() or (removed & (depth[pad:-pad, pad:-pad] > width)).any():
+        return mask
+    white = (low >= 230) & (chroma < 24)
+    if warm[solid].mean() < .40 or (warm | white)[solid].mean() < .82:
+        return mask
+    # The older white overlay can bridge a tight recess between ribbons.
+    # Require white residue inside each recess before extending the trim.
+    ink_distance = distance[pad:-pad, pad:-pad]
+    extra = core & (ink_distance > 1.7)
+    if 0 < extra.sum() <= .015 * mask.sum() and ink_distance[extra].max() <= width:
+        labels, _ = ndi.label(extra, EIGHT)
+        sizes = np.bincount(labels.ravel())
+        pale_extra = (low >= 180) & (high >= 225) & (chroma <= 65)
+        pale_counts = np.bincount(labels[pale_extra], minlength=len(sizes))
+        white_counts = np.bincount(labels[white], minlength=len(sizes))
+        residue = (pale_counts >= .90 * sizes) & (white_counts >= .10 * sizes)
+        residue[0] = False
+        refined = core & ~residue[labels]
+        if ndi.label(refined, EIGHT)[1] == 1:
+            return refined
+    return core
+
+
 def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False,
                      detect_tinted=False):
     """Find existing die-cut material separately for each sticker."""
@@ -1212,6 +1273,9 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                                   if detect_tinted else (original, False))
                 if detect_tinted and layered is original:
                     layered, cream = strip_layered_rim(pixels, original, width, warm_paper=True)
+                if detect_tinted and layered is original:
+                    layered = strip_even_cream_rim(pixels, original, width)
+                    cream = layered is not original
                 if layered is not original:
                     count = int((original & ~layered).sum())
                     if cream:
@@ -1231,7 +1295,11 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                             tinted_rim_pixels += int(extra.sum())
                             core = tinted
                         elif extra.any():
-                            under_white.setdefault(index, []).append((region, extra))
+                            # Small transitions from the ink to a white rim
+                            # can be cream-colored on an already cleaned sheet.
+                            inside = ndi.binary_erosion(np.pad(core, 1), EIGHT)[1:-1, 1:-1]
+                            if np.count_nonzero(extra & inside) >= .40 * extra.sum():
+                                under_white.setdefault(index, []).append((region, extra))
                 if core is not original and clean_join_residue:
                     trimmed = trim_joined_rim_residue(pixels, core, width)
                     join_residue_pixels += int((core & ~trimmed).sum())
