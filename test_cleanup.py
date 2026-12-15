@@ -529,6 +529,23 @@ class CleanupTests(unittest.TestCase):
                 self.assertEqual(details['bridge_pixels'], 0)
                 self.assertTrue(details['retained_artwork_rgba_preserved'])
 
+    def test_full_cleanup_accepts_one_sticker_that_spans_the_canvas(self):
+        for mode in ('RGB', 'RGBA'):
+            with self.subTest(mode=mode):
+                source = self.root / f'one-{mode}.png'
+                image = Image.new(mode, (448, 256), 'white' if mode == 'RGB' else (0, 0, 0, 0))
+                draw = ImageDraw.Draw(image)
+                draw.rounded_rectangle((8, 8, 439, 247), radius=24, fill='#355682')
+                center = (222, 122)
+                draw.rectangle((140, 65, 295, 185), fill=IVORY)
+                image.save(source)
+
+                self.cli('--copy', source)
+                output = source.with_name(f'{source.stem}-clean.png')
+                self.geometry(output, 1, border=4)
+                with Image.open(output) as cleaned:
+                    self.assertEqual(cleaned.getpixel(center), IVORY)
+
     def test_preserves_detached_alpha_artwork(self):
         original = self.root / 'detached.png'
         self.draw_sheet(original)

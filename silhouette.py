@@ -738,10 +738,6 @@ def find_silhouettes(rgba, grid=None):
         if best is not None:
             primary, seam = best
     labels, count = ndi.label(primary, EIGHT)
-    if count == 1:
-        rows, cols = np.where(primary)
-        if np.ptp(cols) > mask.shape[1] * .70 and np.ptp(rows) > mask.shape[0] * .70:
-            raise ValueError('A single silhouette spans the sheet. Provide --grid for touching stickers.')
     core = np.zeros(mask.shape, bool)
     for i, box in enumerate(ndi.find_objects(labels), 1):
         piece = labels[box] == i
