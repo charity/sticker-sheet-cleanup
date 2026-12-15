@@ -618,6 +618,27 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(details['separation_artwork_pixels'], 0)
         self.assertTrue(details['retained_artwork_rgba_preserved'])
 
+    def test_opaque_split_preserves_artwork_excluded_by_color_seeds(self):
+        source = self.root / 'joined-on-white.png'
+        image = Image.new('RGB', (616, 352), 'white')
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((35, 55, 240, 268), radius=22, fill='#326ca1')
+        draw.rounded_rectangle((273, 55, 480, 268), radius=22, fill='#a42b67')
+        draw.rectangle((235, 156, 278, 162), fill='#111111')
+        gray = (165, 165, 165)
+        draw.rectangle((15, 116, 50, 188), fill=gray)
+        image.save(source)
+
+        self.cli('--copy', '--debug', source)
+        output = source.with_name('joined-on-white-clean.png')
+        self.geometry(output, 2, border=4)
+        details = json.loads(source.with_name('joined-on-white-report.json').read_text())['stages'][-1]['details']
+        self.assertTrue(details['separation_inferred_gap'])
+        self.assertGreater(details['recovered_foreground_pixels'], 2_000)
+        with Image.open(output) as cleaned:
+            gray_pixels = np.all(np.asarray(cleaned) == (*gray, 255), axis=2)
+            self.assertEqual(gray_pixels.sum(), 36 * 73)
+
     def test_full_cleanup_accepts_one_sticker_that_spans_the_canvas(self):
         for mode in ('RGB', 'RGBA'):
             with self.subTest(mode=mode):

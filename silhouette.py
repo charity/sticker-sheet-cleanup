@@ -1037,6 +1037,28 @@ def fill_checker_gaps(rgba, owners):
         owners[region][restored] = index
 
 
+def preserve_opaque_split_artwork(rgb, foreground, owners):
+    """Use accepted color silhouettes as markers when they omit interior ink."""
+    labels, _ = ndi.label(foreground, EIGHT)
+    sizes = np.bincount(labels.ravel())
+    seeded = np.bincount(labels[owners > 0], minlength=len(sizes))
+    supported = seeded >= .80 * sizes
+    supported[0] = False
+    domain = supported[labels]
+    missing = domain & (owners == 0)
+    ink = (rgb.min(axis=2) < 191) | (np.ptp(rgb, axis=2) > 64)
+    interior = ndi.binary_erosion(domain, EIGHT, iterations=4)
+    if np.count_nonzero(missing & ink & interior) < max(150, round(.002 * domain.sum())):
+        return owners, 0
+
+    # Keep touching pixels assigned to one sticker or the other. Layout
+    # creates the transparent gutter between the resulting independent tiles.
+    domain |= owners > 0
+    distance = ndi.distance_transform_edt(domain)
+    restored = watershed(-distance, owners, mask=domain, connectivity=EIGHT)
+    return restored, int(np.count_nonzero(missing & (restored > 0)))
+
+
 def trim_joined_rim_residue(rgba, core, width):
     """Drop shallow edge residue unsupported by the opaque artwork contour."""
     rgb, alpha = rgba[..., :3], rgba[..., 3]
@@ -1129,6 +1151,11 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
     if anchors is None:
         core, details, mask = find_silhouettes(rgba, grid)
         owners, _ = ndi.label(core, EIGHT)
+        if (details['background'] == 'solid' and details.get('separation_inferred_gap')
+                and np.median(rgba[0, :, :3]) > 225):
+            owners, restored = preserve_opaque_split_artwork(rgba[..., :3], mask, owners)
+            if restored:
+                details['recovered_foreground_pixels'] = restored
     else:
         mask, background = object_mask(rgba)
         supports = artwork_seeds(rgba, mask, max(36, round(mask.size * .014)))
