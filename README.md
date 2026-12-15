@@ -2,7 +2,9 @@
 
 I make sticker sheets with ChatGPT and use StixCut and Liene PixCut to print and cut them. A sheet can look great on screen and still have fuzzy background pixels, uneven white borders, or two stickers joined by a stray sliver. This tool cleans up the PNG before it goes into the print-and-cut workflow.
 
-> **Use at your own risk.** Like most CTOs, I do not read the code. I _do_ look at stickers. The robot can count to seven and pass all tests and still fuck up where it put sticker 8.
+this tool also accounts for a bunch of things stixcut and pixcut don't do well. in short, it's magic. you're welcome.
+
+> use at your own risk! like most CTOs, i don't read the code. i just look at stickers.
 
 ## How to use it
 
