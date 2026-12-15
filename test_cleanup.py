@@ -123,12 +123,37 @@ class CleanupTests(unittest.TestCase):
         self.assertIn('Inspect the result before printing.', result.stderr)
         self.geometry(self.root / 'touching-clean.png', 3)
 
+    def test_warns_about_white_rim_contact_but_not_a_narrow_gap(self):
+        anchors = json.dumps([[.24, .50], [.55, .50]])
+        for touching in (False, True):
+            with self.subTest(touching=touching):
+                source = self.root / f'edges-{touching}.png'
+                image = Image.new('RGBA', (616, 352))
+                draw = ImageDraw.Draw(image)
+                for left, right in ((62, 244), (247, 430)):
+                    draw.rectangle((left, 110, right, 240), fill='white')
+                    draw.rectangle((left + 5, 115, right - 5, 235), fill='#354c8f')
+                if touching:
+                    draw.line((244, 175, 247, 175), fill='white')
+                image.save(source)
+
+                result = self.cli('--anchors', anchors, '--copy', '--debug', source)
+                report = json.loads(source.with_name(f'{source.stem}-report.json').read_text())
+                details = report['stages'][-1]['details']
+                self.assertEqual(details['separation_pixels'], 0)
+                self.assertEqual(details['separation_artwork_pixels'], 0)
+                self.assertEqual(bool(details['separation_seam_pixels']), touching)
+                self.assertEqual('separated touching or overlapping stickers' in result.stderr, touching)
+                self.assertNotIn('Artwork may have changed', result.stderr)
+
     def test_review_threshold_and_overlapping_counts(self):
         self.assertIsNone(cleanup_review({'source_deep_pixels_omitted': 149}))
-        small_cut = cleanup_review({'separation_pixels': 107})
-        self.assertIn('(107 pixels flagged)', small_cut)
+        self.assertIsNone(cleanup_review({'separation_pixels': 47}))
+        small_cut = cleanup_review({'background': 'source_alpha', 'separation_seam_pixels': 1})
+        self.assertIn('separated touching or overlapping stickers', small_cut)
         self.assertIn('Check the sticker count and artwork on both sides of the cut', small_cut)
-        note = cleanup_review({'separation_pixels': 150, 'source_deep_pixels_omitted': 148})
+        self.assertIn('could not confirm a gap', cleanup_review({'separation_inferred_gap': True}))
+        note = cleanup_review({'separation_artwork_pixels': 150, 'source_deep_pixels_omitted': 148})
         self.assertIn('(150 pixels flagged)', note)
         self.assertEqual(note.count('Inspect the result'), 1)
 

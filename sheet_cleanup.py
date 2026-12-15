@@ -1748,17 +1748,18 @@ def protected_cleanup(image, border=5, gap=5, max_trim=24, grid=None, log=None):
 
 def cleanup_review(details, minimum_pixels=150):
     changes = []
-    # These estimates can describe the same pixels. Use the largest count
-    # instead of counting the separation cut and the lost pixels twice.
-    separation = details.get('separation_pixels', 0)
-    affected = max(separation,
-                   details.get('source_deep_pixels_omitted', 0),
+    seam = details.get('separation_seam_pixels', 0)
+    artwork = details.get('separation_artwork_pixels', 0)
+    affected = max(artwork, details.get('source_deep_pixels_omitted', 0),
                    details.get('guided_trim_pixels', 0))
-    # A narrow cut through artwork can transfer a much larger area to the
-    # wrong sticker. The cut's pixel count alone cannot establish ownership.
-    if separation or affected >= minimum_pixels:
+    if artwork or affected >= minimum_pixels:
         changes.append(f'Artwork may have changed near an edge or join ({affected:,} pixels flagged)')
-    if separation:
+    inferred_gap = details.get('separation_inferred_gap') or (seam and details.get('background') != 'source_alpha')
+    if inferred_gap:
+        changes.append('Cleanup split stickers where it could not confirm a gap')
+    elif seam:
+        changes.append('Cleanup separated touching or overlapping stickers')
+    if seam or inferred_gap:
         changes.append('Check the sticker count and artwork on both sides of the cut')
     bridge = details.get('bridge_pixels', 0)
     if bridge >= minimum_pixels:

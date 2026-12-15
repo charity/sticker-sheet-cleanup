@@ -453,7 +453,6 @@ def cut_with_markers(mask, distance, markers):
     for a, b in [(np.s_[1:, :], np.s_[:-1, :]), (np.s_[:, 1:], np.s_[:, :-1]),
                  (np.s_[1:, 1:], np.s_[:-1, :-1]), (np.s_[1:, :-1], np.s_[:-1, 1:])]:
         seam[a] |= (owner[a] != owner[b]) & (owner[a] > 0) & (owner[b] > 0)
-    deep = int(np.count_nonzero(seam & (distance > 4)))
     owner[seam] = 0
     pieces = np.zeros(mask.shape, bool)
     for i, region in enumerate(ndi.find_objects(owner), 1):
@@ -468,7 +467,17 @@ def cut_with_markers(mask, distance, markers):
         pieces[region] |= kept
     if ndi.label(pieces, EIGHT)[1] != count:
         raise ValueError('Segmentation did not produce independent silhouettes')
-    return pieces, deep
+    return pieces, seam
+
+
+def separation_details(rgba, seam, distance):
+    rgb = rgba[..., :3][seam]
+    pale = (rgb.min(axis=1) >= 191) & (np.ptp(rgb, axis=1) <= 64)
+    return {
+        'separation_pixels': int(np.count_nonzero(seam & (distance > 4))),
+        'separation_seam_pixels': len(rgb),
+        'separation_artwork_pixels': int(np.count_nonzero(~pale)),
+    }
 
 
 def artwork_seeds(rgba, foreground, minimum):
@@ -600,7 +609,8 @@ def find_silhouettes(rgba, grid=None):
     distance = ndi.distance_transform_edt(primary).astype(np.float32)
     baseline_count = len(main_ids)
     expected = grid[0] * grid[1] if grid else None
-    separation_pixels = 0
+    seam = np.zeros_like(primary)
+    inferred_split = False
     split_done = ((recovered and expected in (None, baseline_count)) or
                   (expected is None and background == 'source_alpha'
                    and has_independent_bordered_artwork(rgba, labels, main_ids)))
@@ -628,17 +638,16 @@ def find_silhouettes(rgba, grid=None):
                 colored = seeds > 0
                 if coverage > primary.sum() * .64:
                     primary = colored
+                    inferred_split = n > baseline_count
                     split_done = True
                     break
             elif n > baseline_count:
                 if len(np.unique(labels[primary & (seeds > 0)])) < baseline_count:
                     continue
                 try:
-                    cut, deep = cut_with_markers(primary, distance, np.where(primary, seeds, 0))
+                    primary, seam = cut_with_markers(primary, distance, np.where(primary, seeds, 0))
                 except ValueError:
                     continue
-                primary = cut
-                separation_pixels = deep
                 split_done = True
                 break
 
@@ -656,22 +665,22 @@ def find_silhouettes(rgba, grid=None):
             for marker, seed in enumerate(seed_ids, 1):
                 points[seeds == seed] = marker
             try:
-                candidate, deep = cut_with_markers(primary, distance, points)
+                candidate, candidate_seam = cut_with_markers(primary, distance, points)
             except ValueError:
                 continue
             # Without layout evidence, a deep cut needs substantial bodies
             # on both sides and a neck thin relative to the canvas.
             allowance = max(24, round(mask.size * .00025))
+            deep = np.count_nonzero(candidate_seam & (distance > 4))
             if deep <= allowance or expected == n:
-                best = candidate, deep
+                best = candidate, candidate_seam
                 break
         if best is None and expected is not None and baseline_count != expected:
             if baseline_count > expected:
                 raise ValueError(f'Found {baseline_count} silhouettes but grid specifies {expected}')
             best = cut_with_markers(primary, distance, grid_markers(distance, grid))
         if best is not None:
-            primary, deep = best
-            separation_pixels = deep
+            primary, seam = best
     labels, count = ndi.label(primary, EIGHT)
     if count == 1:
         rows, cols = np.where(primary)
@@ -684,7 +693,8 @@ def find_silhouettes(rgba, grid=None):
             piece = ndi.binary_fill_holes(piece)
         core[box] |= piece & (rgba[box][..., 3] > 0)
     details = {'background': background, 'sticker_count': count,
-               'separation_pixels': separation_pixels, 'segmentation': 'silhouette_components'}
+               'segmentation': 'silhouette_components', 'separation_inferred_gap': inferred_split,
+               **separation_details(rgba, seam, distance)}
     if recovered:
         details['reconstructed_pale_contours'] = True
         details['recovered_open_ribbons'] = recovered
@@ -736,7 +746,7 @@ def anchor_owners(mask, anchors, supports=()):
     seam = np.zeros_like(mask)
     for first, second in ((np.s_[1:, :], np.s_[:-1, :]), (np.s_[:, 1:], np.s_[:, :-1])):
         seam[first] |= (labels[first] > 0) & (labels[second] > 0) & (labels[first] != labels[second])
-    return labels, int(np.count_nonzero(seam & (distance > 4)))
+    return labels, seam, distance
 
 
 def attach_fragments(rgba, mask, owners, background, guided=False):
@@ -918,9 +928,9 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
     else:
         mask, background = object_mask(rgba)
         supports = artwork_seeds(rgba, mask, max(36, round(mask.size * .014)))
-        owners, deep = anchor_owners(mask, anchors, supports)
+        owners, seam, distance = anchor_owners(mask, anchors, supports)
         details = {'background': background, 'sticker_count': len(anchors),
-                   'separation_pixels': deep, 'segmentation': 'guided_sticker_centers'}
+                   'segmentation': 'guided_sticker_centers', **separation_details(rgba, seam, distance)}
     if details['background'] in ('source_alpha', 'checkerboard_grid') or anchors is not None:
         owners = attach_fragments(rgba, mask, owners, details['background'], guided=anchors is not None)
     if anchors is not None:
@@ -929,7 +939,7 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
         if kind in ('checkerboard', 'checkerboard_grid') or near_white_solid:
             fill_checker_gaps(rgba, owners)
             details['reconstructed_pale_contours'] = True
-    if anchors is not None and details['background'] == 'source_alpha' and deep:
+    if anchors is not None and details['background'] == 'source_alpha' and details['separation_pixels']:
         deleted = trim_dark_join(rgba, mask, owners)
         details['guided_trim_pixels'] = deleted
     paper_color = None
