@@ -7,7 +7,7 @@ I make sticker sheets with ChatGPT and use StixCut and Liene PixCut to print and
 ## How to use it
 
 1. **Gather your sticker slogans and some visual inspiration.** Give both to ChatGPT and ask it to generate a sticker sheet on a 7×4 landscape canvas. Tell it how many columns and rows you want, such as four columns and two rows for eight stickers.
-2. **Save the PNG and run cleanup.** In Terminal, activate the virtual environment from the setup section below, then run `python sheet_cleanup.py "my stickers.png"`. Cleanup updates the file and saves the original under `.originals/`. Add `--copy` to get a separate `my stickers-clean.png` for a trial run. Open the result and check the sticker count and any seams flagged by the script.
+2. **Once you have a sticker sheet you like the look of, save it to disk as a PNG and run this script on it.** In Terminal, activate the virtual environment from the setup section below, then run `python sheet_cleanup.py "my stickers.png"`. Cleanup updates the file and saves the original under `.originals/`. Add `--copy` to get a separate `my stickers-clean.png` for a trial run. Open the result and check the sticker count and any seams flagged by the script.
 3. **Open the cleaned PNG in StixCut.** Choose landscape, make the sheet as large as it will fit, then print.
 
 Full cleanup removes the inferred background and produces a transparent 7:4 RGBA PNG. It keeps good white borders, smooths rough ones, and rebuilds borders when needed. It moves whole stickers to create transparent gutters without resampling the artwork. The targets are a 5-pixel white rim and a 5-pixel gutter.
