@@ -471,11 +471,31 @@ def cut_with_markers(mask, distance, markers):
 
 
 def separation_details(rgba, seam, distance):
-    rgb = rgba[..., :3][seam]
+    remaining = seam.copy()
+    seams, _ = ndi.label(seam, EIGHT)
+    for index, (y, x) in enumerate(ndi.find_objects(seams), 1):
+        # An old white rim can overlap another rim without touching the
+        # artwork. Give slightly discolored rims a wider safety margin.
+        box = np.s_[max(0, y.start - 12):y.stop + 12, max(0, x.start - 12):x.stop + 12]
+        local = seams[box] == index
+        rgb = rgba[box][..., :3]
+        opaque = rgba[box][..., 3] >= 192
+        pale = (rgb.min(axis=2) >= 191) & (np.ptp(rgb, axis=2) <= 64)
+        ink = ndi.binary_opening(opaque & ~pale, EIGHT)
+        if not ink.any() or pale[local].mean() < .6:
+            continue
+        clearance = ndi.distance_transform_edt(~ink)[local]
+        colors = rgb[local]
+        white = np.all((colors.min(axis=1) >= 235) & (np.ptp(colors, axis=1) <= 14))
+        if (white and clearance.min() >= 3) or (clearance.min() >= 5 and np.median(clearance) >= 7):
+            remaining[box][local] = False
+
+    rgb = rgba[..., :3][remaining]
     pale = (rgb.min(axis=1) >= 191) & (np.ptp(rgb, axis=1) <= 64)
     return {
         'separation_pixels': int(np.count_nonzero(seam & (distance > 4))),
-        'separation_seam_pixels': len(rgb),
+        'separation_seam_pixels': int(seam.sum()),
+        'separation_rim_only_pixels': int((seam & ~remaining).sum()),
         'separation_artwork_pixels': int(np.count_nonzero(~pale)),
     }
 

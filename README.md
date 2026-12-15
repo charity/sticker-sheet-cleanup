@@ -31,7 +31,7 @@ python3 -m venv .venv
 - `--cleanup` (or `--step cleanup`) removes shallow pale fringe and nearby specks from an already-transparent PNG. It keeps the canvas, sticker positions, and coherent white die-cut borders. Try `python3 sheet_cleanup.py --cleanup --copy "sheet.png"` to save a separate result.
 - When touching stickers form a known regular grid, use `--grid 4x2` or the appropriate column and row count.
 - For ambiguous or uneven layouts, use `--anchors '[[0.2,0.25],[0.75,0.25],[0.45,0.7]]'` with one `[x,y]` coordinate inside each sticker, measured from the upper left as fractions of the canvas dimensions.
-- Standard output reports `OK filename` on success. Review notes go to standard error when cleanup separates touching or overlapping stickers, splits where it cannot confirm a gap, makes substantial changes, or reconstructs a pale edge using guides. A seam crossing likely artwork gets a separate note. Moving nearby stickers farther apart does not trigger a separation warning. Use `--verbose` to see smaller changes or `--debug` for the detailed counts.
+- Standard output reports `OK filename` on success. Review notes go to standard error when cleanup separates touching or overlapping artwork, splits where it cannot confirm a gap, makes substantial changes, or reconstructs a pale edge using guides. Widening a gap or removing overlapping white rims can be done without a separation warning. Use `--verbose` to see smaller changes or `--debug` for the detailed counts.
 
 ## Regression testing
 

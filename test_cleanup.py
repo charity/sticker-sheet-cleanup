@@ -123,28 +123,31 @@ class CleanupTests(unittest.TestCase):
         self.assertIn('Inspect the result before printing.', result.stderr)
         self.geometry(self.root / 'touching-clean.png', 3)
 
-    def test_warns_about_white_rim_contact_but_not_a_narrow_gap(self):
+    def test_white_rim_contact_and_narrow_gaps_are_quiet(self):
         anchors = json.dumps([[.24, .50], [.55, .50]])
-        for touching in (False, True):
-            with self.subTest(touching=touching):
-                source = self.root / f'edges-{touching}.png'
+        for join in ('gap', 'thin-rim', 'ragged-rim'):
+            with self.subTest(join=join):
+                source = self.root / f'edges-{join}.png'
                 image = Image.new('RGBA', (616, 352))
                 draw = ImageDraw.Draw(image)
+                width = 9 if join == 'ragged-rim' else 5
                 for left, right in ((62, 244), (247, 430)):
                     draw.rectangle((left, 110, right, 240), fill='white')
-                    draw.rectangle((left + 5, 115, right - 5, 235), fill='#354c8f')
-                if touching:
+                    draw.rectangle((left + width, 110 + width, right - width, 240 - width), fill='#354c8f')
+                if join == 'thin-rim':
                     draw.line((244, 175, 247, 175), fill='white')
+                elif join == 'ragged-rim':
+                    draw.rectangle((244, 169, 247, 181), fill='white')
+                    draw.line((244, 169, 247, 169), fill=(191, 157, 165, 232))
                 image.save(source)
 
                 result = self.cli('--anchors', anchors, '--copy', '--debug', source)
                 report = json.loads(source.with_name(f'{source.stem}-report.json').read_text())
                 details = report['stages'][-1]['details']
-                self.assertEqual(details['separation_pixels'], 0)
                 self.assertEqual(details['separation_artwork_pixels'], 0)
-                self.assertEqual(bool(details['separation_seam_pixels']), touching)
-                self.assertEqual('separated touching or overlapping stickers' in result.stderr, touching)
-                self.assertNotIn('Artwork may have changed', result.stderr)
+                self.assertEqual(bool(details['separation_seam_pixels']), join != 'gap')
+                self.assertEqual(details['separation_seam_pixels'], details['separation_rim_only_pixels'])
+                self.assertNotIn('NOTE', result.stderr)
 
     def test_review_threshold_and_overlapping_counts(self):
         self.assertIsNone(cleanup_review({'source_deep_pixels_omitted': 149}))

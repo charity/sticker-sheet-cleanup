@@ -1748,13 +1748,17 @@ def protected_cleanup(image, border=5, gap=5, max_trim=24, grid=None, log=None):
 
 def cleanup_review(details, minimum_pixels=150):
     changes = []
-    seam = details.get('separation_seam_pixels', 0)
+    rim_only = details.get('separation_rim_only_pixels', 0)
+    seam = details.get('separation_seam_pixels', 0) - rim_only
     artwork = details.get('separation_artwork_pixels', 0)
-    affected = max(artwork, details.get('source_deep_pixels_omitted', 0),
-                   details.get('guided_trim_pixels', 0))
+    omitted = details.get('source_deep_pixels_omitted', 0)
+    if rim_only and not seam:
+        omitted -= min(rim_only, details.get('source_deep_pale_pixels_omitted', 0))
+    affected = max(artwork, omitted, details.get('guided_trim_pixels', 0))
     if artwork or affected >= minimum_pixels:
         changes.append(f'Artwork may have changed near an edge or join ({affected:,} pixels flagged)')
-    inferred_gap = details.get('separation_inferred_gap') or (seam and details.get('background') != 'source_alpha')
+    inferred_gap = details.get('separation_inferred_gap') or (
+        details.get('separation_seam_pixels', 0) and details.get('background') != 'source_alpha')
     if inferred_gap:
         changes.append('Cleanup split stickers where it could not confirm a gap')
     elif seam:
