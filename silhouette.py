@@ -1082,6 +1082,30 @@ def trim_joined_rim_residue(rgba, core, width):
     return candidate
 
 
+def strip_white_rim_over_dark_keyline(rgb, mask, width, core):
+    """Recover a narrow, off-white rim backed by a continuous dark keyline."""
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    pale = (low >= 230) & (high - low <= 22)
+    if not (core & pale).any():
+        return core
+    candidate = _strip_rim_mask(pale, mask, width)
+    if candidate is mask or (candidate & ~core).any():
+        return core
+    edge = candidate & ~ndi.binary_erosion(candidate, EIGHT, border_value=0)
+    # A few pale flecks do not justify redrawing an otherwise finished rim.
+    if np.count_nonzero(core & ~candidate) < .18 * edge.sum():
+        return core
+    inset = ndi.binary_erosion(candidate, EIGHT)
+    inner_edge = inset & ~ndi.binary_erosion(inset, EIGHT)
+    # The transition into the keyline can be antialiased. Check both
+    # layers so an exposed cream panel alone cannot qualify as rim.
+    if (np.count_nonzero(edge & (high < 190)) < .65 * edge.sum()
+            or not inner_edge.any()
+            or np.count_nonzero(inner_edge & (high < 160)) < .85 * inner_edge.sum()):
+        return core
+    return candidate
+
+
 def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False,
                      detect_tinted=False):
     """Find existing die-cut material separately for each sticker."""
@@ -1099,12 +1123,17 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
             baked_paper_pixels = 0
             join_residue_pixels = 0
             tinted_rim_pixels = 0
+            off_white_rim_pixels = 0
             for component, region in enumerate(ndi.find_objects(labels), 1):
                 original = labels[region] == component
                 pixels = rgba[box][region]
                 rgb = pixels[..., :3]
                 core = strip_white_rim(rgb, original, width)
                 if detect_tinted:
+                    extended = strip_white_rim_over_dark_keyline(rgb, original, width, core)
+                    if extended is not core:
+                        off_white_rim_pixels += int((core & ~extended).sum())
+                        core = extended
                     tinted = strip_tinted_rim(pixels, original, width, core)
                     if tinted is not core:
                         extra = core & ~tinted
@@ -1131,6 +1160,8 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                     replacement['join_residue_pixels'] = join_residue_pixels
                 if tinted_rim_pixels:
                     replacement['tinted_rim_pixels'] = tinted_rim_pixels
+                if off_white_rim_pixels:
+                    replacement['off_white_rim_pixels'] = off_white_rim_pixels
                 replaced.append(replacement)
         # A warm line under an existing white rim can be intentional artwork.
         # A repeated second border across the sheet is stronger evidence.

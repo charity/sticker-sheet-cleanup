@@ -578,6 +578,33 @@ class CleanupTests(unittest.TestCase):
             np.testing.assert_array_equal(after[mask], before[mask])
             self.assertEqual(ndi.label(after[..., 3] > 0)[1], 7)
 
+    def test_replaces_off_white_rim_even_under_a_finished_white_rim(self):
+        keyline = (20, 18, 22, 255)
+        off_white = (245, 240, 233, 255)
+        for outer_width in (0, 5):
+            with self.subTest(outer_width=outer_width):
+                source = self.root / f'off-white-{outer_width}.png'
+                image = Image.new('RGBA', (616, 352))
+                draw = ImageDraw.Draw(image)
+                draw.rectangle((40 - outer_width, 45 - outer_width,
+                                265 + outer_width, 290 + outer_width), fill='white')
+                draw.rectangle((40, 45, 265, 290), fill=off_white)
+                draw.rectangle((42, 47, 263, 288), fill=keyline)
+                draw.rectangle((46, 51, 259, 284), fill=IVORY)
+                before = np.array(image)
+                before[..., 3] = antialiased_coverage(before[..., 3] > 0)
+                before[(before[..., 3] > 0) & np.all(before[..., :3] == 0, axis=2), :3] = 255
+                Image.fromarray(before).save(source)
+
+                self.cli(source)
+                with Image.open(source) as cleaned:
+                    after = np.array(cleaned)
+                self.geometry(source, 1)
+                self.assertFalse(np.all(after == off_white, axis=2).any())
+                np.testing.assert_array_equal(after[47:289, 42:264], before[47:289, 42:264])
+                self.assertEqual(after[41, 150, 3], 0)
+                self.assertIn('unchanged', self.cli(source).stdout)
+
     def test_polish_only_keeps_artwork_positions_when_weak_alpha_links_rims(self):
         source = self.root / 'fringe.png'
         image = Image.new('RGBA', (616, 352))
