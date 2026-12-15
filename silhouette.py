@@ -264,6 +264,28 @@ def _strip_rim_mask(white, mask, width, ornaments=None):
     return mask
 
 
+def strip_tinted_rim(rgba, mask, width):
+    """Find a warm exterior cut band without treating saturated ribbons as rim."""
+    rgb = rgba[..., :3]
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    chroma = high - low
+    strong = (rgba[..., 3] >= 210) & ((low < 175) | (chroma > 70))
+    warm = ((rgb[..., 0].astype(np.int16) - rgb[..., 2] >= 12) &
+            (low >= 188) & (high >= 230) & (chroma <= 66))
+    for minimum, maximum_chroma in ((188, 66), (217, 40)):
+        pale = (low >= minimum) & (high >= 230) & (chroma <= maximum_chroma)
+        core = _strip_rim_mask(pale, mask, width)
+        rim = mask & ~core
+        if not rim.any() or warm[rim].mean() < .35 or strong[rim].mean() > .012:
+            continue
+        if minimum == 188:
+            inner_edge = core & ~ndi.binary_erosion(core, EIGHT)
+            if strong[inner_edge].mean() < .55:
+                continue
+        return core
+    return mask
+
+
 def strip_baked_paper_rim(rgb, mask, width, background):
     """Remove a warm paper halo when it is distinct from a pale solid matte."""
     if width < 6:
@@ -398,6 +420,33 @@ def stripped_rim_residue(rgba, vicinity):
                     trim |= flakes
             residue[box][original] = trim[original]
     return residue
+
+
+def stray_margin_lines(alpha):
+    """Find long, thin rows or columns of source residue near a transparent edge."""
+    visible = alpha >= 96
+    removed = np.zeros_like(visible)
+    for source, target in ((visible, removed), (visible.T, removed.T)):
+        height, width = source.shape
+        band = max(4, round(.025 * height))
+        thickness = max(2, round(.013 * height))
+        for edge, result in ((source, target), (source[::-1], target[::-1])):
+            rows = np.zeros(band, dtype=bool)
+            for y, row in enumerate(edge[:band]):
+                if row.sum() < .32 * width:
+                    continue
+                ends = np.flatnonzero(np.diff(np.r_[False, row, False]))
+                rows[y] = (ends[1::2] - ends[::2]).max() >= .06 * width
+            for start, end in np.flatnonzero(np.diff(np.r_[False, rows, False])).reshape(-1, 2):
+                if end - start > thickness or end >= band - 2:
+                    continue
+                # Artwork that starts with a long flat side stays wide below it.
+                if edge[end:end + 3].sum(axis=1).max() >= .32 * width:
+                    continue
+                if edge[end].sum() <= .03 * width:
+                    end += 1
+                result[start:end] = True
+    return removed & (alpha > 0)
 
 
 def object_mask(rgba, allow_grid=True):
@@ -935,12 +984,15 @@ def trim_joined_rim_residue(rgba, core, width):
     return candidate
 
 
-def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False):
+def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False,
+                     detect_tinted=False):
     """Find existing die-cut material separately for each sticker."""
     replaced = []
     rim_pixels = np.zeros(owners.shape, dtype=bool)
     if width:
-        for index, box in enumerate(ndi.find_objects(owners), 1):
+        boxes = ndi.find_objects(owners)
+        under_white = {}
+        for index, box in enumerate(boxes, 1):
             if box is None:
                 continue
             local = owners[box]
@@ -948,11 +1000,21 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
             removed = 0
             baked_paper_pixels = 0
             join_residue_pixels = 0
+            tinted_rim_pixels = 0
             for component, region in enumerate(ndi.find_objects(labels), 1):
                 original = labels[region] == component
                 pixels = rgba[box][region]
                 rgb = pixels[..., :3]
                 core = strip_white_rim(rgb, original, width)
+                if detect_tinted:
+                    tinted = strip_tinted_rim(pixels, original, width)
+                    if tinted is not original and not (tinted & ~core).any():
+                        extra = core & ~tinted
+                        if core is original:
+                            tinted_rim_pixels += int(extra.sum())
+                            core = tinted
+                        elif extra.any():
+                            under_white.setdefault(index, []).append((region, extra))
                 if core is not original and clean_join_residue:
                     trimmed = trim_joined_rim_residue(pixels, core, width)
                     join_residue_pixels += int((core & ~trimmed).sum())
@@ -969,7 +1031,21 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                     replacement['baked_paper_pixels'] = baked_paper_pixels
                 if join_residue_pixels:
                     replacement['join_residue_pixels'] = join_residue_pixels
+                if tinted_rim_pixels:
+                    replacement['tinted_rim_pixels'] = tinted_rim_pixels
                 replaced.append(replacement)
+        # A warm line under an existing white rim can be intentional artwork.
+        # A repeated second border across the sheet is stronger evidence.
+        if len(under_white) >= max(1, (len(boxes) + 1) // 2):
+            for replacement in replaced:
+                index = replacement['source_label']
+                for region, extra in under_white.get(index, ()):
+                    rim = rim_pixels[boxes[index - 1]][region]
+                    count = int((extra & ~rim).sum())
+                    if count:
+                        rim |= extra
+                        replacement['removed_pixels'] += count
+                        replacement['tinted_rim_pixels'] = replacement.get('tinted_rim_pixels', 0) + count
     return rim_pixels, replaced
 
 
@@ -1003,7 +1079,8 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24):
             paper_color = matte
     clean_join_residue = (details['background'] == 'source_alpha' and
                           details['separation_pixels'] > 0)
-    rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim, paper_color, clean_join_residue)
+    rim_pixels, replaced = strip_owner_rims(rgba, owners, max_trim, paper_color, clean_join_residue,
+                                           detect_tinted=details['background'] == 'source_alpha')
     owners[rim_pixels] = 0
     details['replaced_white_borders'] = replaced
     if details['background'] == 'source_alpha':

@@ -529,6 +529,48 @@ class CleanupTests(unittest.TestCase):
                 self.assertEqual(details['bridge_pixels'], 0)
                 self.assertTrue(details['retained_artwork_rgba_preserved'])
 
+    def test_full_cleanup_replaces_a_tinted_rim_and_drops_a_margin_line(self):
+        source = self.root / 'tinted.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        draw.line((4, 0, 608, 0), fill='#729637', width=2)
+        tint = (248, 224, 198, 255)
+        artwork = (13, 98, 141, 255)
+        draw.rounded_rectangle((25, 40, 280, 310), radius=25, fill=tint)
+        draw.rounded_rectangle((35, 50, 270, 300), radius=15, fill=artwork)
+        image.save(source)
+
+        result = self.cli('--copy', '--debug', source)
+        self.assertIn('converted suspected non-white die-cut borders', result.stderr)
+        report = json.loads(source.with_name('tinted-report.json').read_text())['stages'][-1]['details']
+        self.assertGreater(report['stray_margin_line_pixels_removed'], 0)
+        self.assertEqual(report['bridge_pixels'], 0)
+        self.assertTrue(report['retained_artwork_rgba_preserved'])
+        output = source.with_name('tinted-clean.png')
+        self.geometry(output, 1)
+        with Image.open(output) as cleaned:
+            self.assertFalse(np.all(np.asarray(cleaned) == tint, axis=2).any())
+
+    def test_polish_only_keeps_artwork_positions_when_weak_alpha_links_rims(self):
+        source = self.root / 'fringe.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        draw.line((280, 180, 330, 180), fill=(215, 204, 212, 28))
+        art = (24, 94, 165, 255)
+        for left in (30, 330):
+            draw.rounded_rectangle((left, 50, left + 250, 310), radius=35, fill='white')
+            draw.rounded_rectangle((left + 5, 55, left + 245, 305), radius=30, fill=art)
+        image.save(source)
+
+        self.cli('--polish-only', '--copy', source)
+        before = np.asarray(image)
+        with Image.open(source.with_name('fringe-clean.png')) as polished:
+            after = np.asarray(polished)
+        np.testing.assert_array_equal(before[np.all(before == art, axis=2)],
+                                      after[np.all(before == art, axis=2)])
+        self.assertEqual(after[180, 300, 3], 0)
+        self.assertEqual(ndi.label(after[..., 3] > 0)[1], 2)
+
     def test_full_cleanup_accepts_one_sticker_that_spans_the_canvas(self):
         for mode in ('RGB', 'RGBA'):
             with self.subTest(mode=mode):

@@ -76,7 +76,7 @@ def smooth_wide_rim(tile, footprint, width):
     return polished, int(changed.sum())
 
 
-def smooth_edge(tile, artwork, *, force=False, width=None):
+def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6):
     """Antialias a short-scale contour while retaining the artwork and interior holes."""
     alpha = tile[..., 3]
     silhouette = ndi.binary_fill_holes(alpha >= 128, NEIGHBORS)
@@ -95,7 +95,7 @@ def smooth_edge(tile, artwork, *, force=False, width=None):
         canonical = antialiased_coverage(silhouette)
         if np.array_equal(alpha[exterior], canonical[exterior]):
             return tile, 0
-    coverage = ndi.gaussian_filter(silhouette.astype(np.float32), 1.6, mode='constant')
+    coverage = ndi.gaussian_filter(silhouette.astype(np.float32), scale, mode='constant')
     smooth_shape = np.where(exterior, coverage >= .5, silhouette)
     smoothed = antialiased_coverage(smooth_shape)
     changed = exterior & (smoothed != alpha)
@@ -226,6 +226,58 @@ def inspect_border(tile, artwork, width):
     return 'keep', 'thin continuous white border'
 
 
+def polish_through_faint_fringe(rgba, gap, max_trim, visible_labels):
+    """Polish proven white rims that weak alpha residue made look joined."""
+    from silhouette import strip_white_rim
+
+    solid = rgba[..., 3] >= 96
+    labels, count = ndi.label(solid, NEIGHBORS)
+    if count < 2:
+        return None
+    areas = np.bincount(labels.ravel())
+    substantial = areas[1:] >= 36
+    if np.count_nonzero(substantial) <= np.count_nonzero(np.bincount(visible_labels.ravel())[1:] >= 36):
+        return None
+
+    result = rgba.copy()
+    fringe = ~ndi.binary_fill_holes(solid, NEIGHBORS) & (rgba[..., 3] > 0)
+    result[fringe] = 0
+    actions = []
+    for index, (y, x) in enumerate(ndi.find_objects(labels), 1):
+        if areas[index] < 36:
+            continue
+        region = np.s_[max(0, y.start - 3):y.stop + 3, max(0, x.start - 3):x.stop + 3]
+        member = labels[region] == index
+        tile = rgba[region].copy()
+        tile[~member] = 0
+        artwork = strip_white_rim(tile[..., :3], member, max_trim)
+        rim = member & ~artwork
+        colors = tile[..., :3][rim]
+        if not rim.any() or ((colors.min(axis=1) >= 235) & (np.ptp(colors, axis=1) <= 12)).mean() < .73:
+            return None
+        distances = rim_widths(tile[..., 3], artwork)
+        if not len(distances) or not 2 <= np.median(distances) <= 9:
+            return None
+        # Use the source rim as the contour and leave the artwork pixels alone.
+        candidate = tile.copy()
+        candidate[..., :3][rim] = 255
+        candidate, _ = smooth_edge(candidate, artwork, force=True, scale=2.5)
+        others = solid[region] & ~member
+        blocked = ndi.binary_dilation(others, NEIGHBORS, iterations=gap)
+        candidate[~member & blocked] = 0
+        occupied = candidate[..., 3] > 0
+        if ndi.label(occupied, NEIGHBORS)[1] != 1:
+            return None
+        result[region][member | occupied] = candidate[member | occupied]
+        changed = int(np.count_nonzero(np.any(tile != candidate, axis=2)))
+        actions.append({'source_label': index, 'action': 'polish',
+                        'reason': 'white rim recovered from faint edge residue', 'polished_pixels': changed})
+    if ndi.label(result[..., 3] > 0, NEIGHBORS)[1] != count:
+        return None
+    return result, {'stage': 'polish', 'border_actions': actions,
+                    'polished_pixels': int(fringe.sum()) + sum(item['polished_pixels'] for item in actions)}
+
+
 def polish_sheet(rgba, width, gap, max_trim):
     """Polish independently visible stickers at their original locations."""
     from silhouette import strip_white_rim
@@ -234,6 +286,10 @@ def polish_sheet(rgba, width, gap, max_trim):
     if visible.all() or not visible.any():
         raise ValueError('Polishing needs a transparent PNG with visible stickers.')
     labels, count = ndi.label(visible, NEIGHBORS)
+    if width:
+        recovered = polish_through_faint_fringe(rgba, gap, max_trim, labels)
+        if recovered is not None:
+            return recovered
     areas = np.bincount(labels.ravel())
     largest = areas[1:].max()
     floor = max(1, min(36, round(largest * .15)))

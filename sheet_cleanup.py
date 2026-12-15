@@ -366,7 +366,7 @@ def valid_spacing(owners, gap=5):
 
 def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             logo_inches=.5, logo_corner='bottom-left', pieces=None, reuse_borders=False,
-            redraw_source_contours=False):
+            redraw_source_contours=False, replace_tinted_rims=()):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
     from border_polish import (has_finished_rim, inspect_border, new_rim_pinholes,
                               redraw_existing_contour, smooth_edge)
@@ -414,7 +414,7 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         polished = 0
         offset_x = offset_y = padding
         source_contour_used = False
-        if reuse_borders and border:
+        if reuse_borders and border and i not in replace_tinted_rims:
             for source_labels, source_boxes, retained_by_component in source_components:
                 ids = np.unique(source_labels[slices][local])
                 if len(ids) != 1 or not ids[0] or retained_by_component[ids[0]] != local.sum():
@@ -449,7 +449,8 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                     offset_x, offset_y = dx, dy
                 break
         if border and not source_contour_used:
-            tile, polished = smooth_edge(tile, padded, force=True)
+            tile, polished = smooth_edge(tile, padded, force=True,
+                                         scale=2.5 if i in replace_tinted_rims else 1.6)
             ring = (tile[..., 3] > 0) & ~envelope
         if reuse_borders and border and action == 'redraw':
             if source_contour_used:
@@ -1772,6 +1773,9 @@ def cleanup_review(details, minimum_pixels=150):
         changes.append('Cleanup reconstructed some pale edges')
     if any(rim.get('baked_paper_pixels') for rim in details.get('replaced_white_borders', [])):
         changes.append('Cleanup trimmed an inferred cream halo near the artwork')
+    tinted = sum(bool(rim.get('tinted_rim_pixels')) for rim in details.get('replaced_white_borders', []))
+    if tinted:
+        changes.append(f'Cleanup converted suspected non-white die-cut borders on {tinted} sticker(s). Visually check the ribbon and artwork edges')
     if changes:
         return '. '.join(changes) + '. Inspect the result before printing.'
     return None
@@ -1787,25 +1791,35 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log, anchors=Non
             report['stages'].append({'stage':'background','method':'protected mask segmentation'})
             log(f'Border: inspect existing rims, polish ragged edges, or rebuild at {border}px')
             log(f'Separate: target {gap}px transparent clearance, minimum 3px')
-            from silhouette import prepare_tiles
+            from silhouette import prepare_tiles, stray_margin_lines
             rgba = np.asarray(prepared)
+            lines = stray_margin_lines(rgba[..., 3])
+            if lines.any():
+                rgba = rgba.copy()
+                rgba[lines] = 0
             core, details, pieces = prepare_tiles(rgba, grid=grid, anchors=anchors, max_trim=max_trim)
+            if lines.any():
+                details['stray_margin_line_pixels_removed'] = int(lines.sum())
             reuse_borders = details['background'] == 'source_alpha'
             # A complete set of old rims and no cut through the artwork are
             # evidence that the original contours can guide a safe redraw.
             redraw_source_contours = (reuse_borders and not details['separation_pixels'] and
                                       len(details['replaced_white_borders']) == details['sticker_count'])
+            tinted_rims = {rim['source_label'] for rim in details['replaced_white_borders']
+                           if rim.get('tinted_rim_pixels')}
             try:
                 rendered, layout = arrange(rgba, core, border=border, gap=gap, pieces=pieces,
                                            reuse_borders=reuse_borders,
-                                           redraw_source_contours=redraw_source_contours)
+                                           redraw_source_contours=redraw_source_contours,
+                                           replace_tinted_rims=tinted_rims)
             except ReviewRequired:
                 if gap == 3:
                     raise
                 log('Preferred clearance could not fit. Retrying with 3px transparent gutters')
                 rendered, layout = arrange(rgba, core, border=border, gap=3, pieces=pieces,
                                            reuse_borders=reuse_borders,
-                                           redraw_source_contours=redraw_source_contours)
+                                           redraw_source_contours=redraw_source_contours,
+                                           replace_tinted_rims=tinted_rims)
             details.update(layout)
             redrawn = {item['source_label'] for item in layout['border_actions'] if item['action'] in ('redraw', 'none')}
             details['replaced_white_borders'] = [rim for rim in details['replaced_white_borders']
@@ -1885,7 +1899,7 @@ def cli(argv=None):
     p.add_argument('--background-only',action='store_true',help='Alias for --step background')
     p.add_argument('--strip-only',action='store_true',help='Alias for --step strip')
     p.add_argument('--cleanup', action='store_true', help='Remove pale edge residue from transparent PNGs')
-    p.add_argument('--polish', action='store_true', help='Smooth existing thin white borders only')
+    p.add_argument('--polish', '--polish-only', action='store_true', help='Smooth existing thin white borders only')
     p.add_argument('--measure-border', '--measure-borders', '--measure', '--check-borders', '--check',
                    action='store_true', help='Estimate white border thickness in pixels without writing files')
     p.add_argument('--border-only',action='store_true',help='Alias for --step border')
