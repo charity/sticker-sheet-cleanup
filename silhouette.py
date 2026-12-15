@@ -1114,7 +1114,7 @@ def strip_white_rim_over_dark_keyline(rgb, mask, width, core):
     return candidate
 
 
-def strip_layered_rim(rgba, mask, width):
+def strip_layered_rim(rgba, mask, width, *, warm_paper=False):
     """Recover artwork inside an old pale cut band and classify its residue."""
     if width < 6:
         return mask, False
@@ -1124,6 +1124,12 @@ def strip_layered_rim(rgba, mask, width):
     low, high = rgb.min(axis=2), rgb.max(axis=2)
     chroma = high - low
     pale = (low >= 210) & (chroma <= 45)
+    warm = rgb[..., 0].astype(np.int16) - rgb[..., 2] >= 12
+    if warm_paper:
+        cream_pixels = (low >= 190) & (high >= 230) & (chroma <= 65) & warm
+        if not (mask & cream_pixels & ~pale).any():
+            return mask, False
+        pale |= cream_pixels
     # The inner pale band isolates the ink line from the broad sticker body.
     # Opening breaks thin contacts before picking the body.
     ink = np.pad(mask & ~pale, 2)
@@ -1152,7 +1158,7 @@ def strip_layered_rim(rgba, mask, width):
     pale_share = pale[solid].mean()
     if pale_share < .74:
         return mask, False
-    if np.count_nonzero(solid & (chroma > 45)) > .025 * edge.sum():
+    if np.count_nonzero(solid & ~pale & (chroma > 45)) > .025 * edge.sum():
         return mask, False
     widths = rim_widths(np.pad(np.where(mask, alpha, 0), 1), np.pad(core, 1))
     if not len(widths):
@@ -1162,10 +1168,12 @@ def strip_layered_rim(rgba, mask, width):
         return mask, False
     # A cream band may still occupy much of the original rim beneath a
     # successful white overlay. Require a nearly closed pale/dark boundary.
-    red, blue = rgb[..., 0][solid], rgb[..., 2][solid]
-    cream = (typical_width >= 3 and pale_share >= .94 and pale_collar >= .96
+    minimum_pale = .93 if warm_paper else .94
+    cream = (typical_width >= 3 and pale_share >= minimum_pale and pale_collar >= .96
              and dark_edge >= .60
-             and np.mean(pale[solid] & (red.astype(np.int16) - blue >= 12)) >= .25)
+             and np.mean((pale & warm)[solid]) >= .25)
+    if warm_paper:
+        return (core, True) if cream else (mask, False)
     extra_ink = solid & (high < 210) & (distance >= 3)
     # An interior pale band plus exterior ink identifies the extra outline.
     # A mostly pale tail can also extend beyond an otherwise ordinary rim.
@@ -1202,6 +1210,8 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                 core = strip_white_rim(rgb, original, width)
                 layered, cream = (strip_layered_rim(pixels, original, width)
                                   if detect_tinted else (original, False))
+                if detect_tinted and layered is original:
+                    layered, cream = strip_layered_rim(pixels, original, width, warm_paper=True)
                 if layered is not original:
                     count = int((original & ~layered).sum())
                     if cream:

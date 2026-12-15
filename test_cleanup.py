@@ -660,6 +660,27 @@ class CleanupTests(unittest.TestCase):
                 np.testing.assert_array_equal(after[50:280, 50:260], before[50:280, 50:260])
                 self.assertIn('unchanged', self.cli(source).stdout)
 
+    def test_strip_only_removes_a_yellow_cream_rim_beneath_white(self):
+        source = self.root / 'strip-cream.png'
+        image = Image.new('RGBA', (616, 352))
+        draw = ImageDraw.Draw(image)
+        cream = (251, 241, 201, 255)
+        draw.rectangle((36, 36, 273, 293), fill='white')
+        draw.rectangle((41, 41, 268, 288), fill=cream)
+        draw.rectangle((50, 50, 259, 279), fill='#182129')
+        draw.rectangle((55, 55, 254, 274), fill=cream)
+        image.save(source)
+
+        result = self.cli('--strip-only', source)
+        self.assertIn('non-white die-cut borders on 1 sticker(s)', result.stderr)
+        with Image.open(source) as stripped:
+            actual = np.array(stripped)
+        expected = np.array(image)
+        expected[:50] = expected[280:] = 0
+        expected[:, :50] = expected[:, 260:] = 0
+        np.testing.assert_array_equal(actual, expected)
+        self.assertIn('unchanged', self.cli('--strip-only', source).stdout)
+
     def test_polish_only_keeps_artwork_positions_when_weak_alpha_links_rims(self):
         source = self.root / 'fringe.png'
         image = Image.new('RGBA', (616, 352))

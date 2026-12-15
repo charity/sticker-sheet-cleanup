@@ -1385,13 +1385,15 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
             return Image.fromarray(rgba), {'stage': 'strip', 'max_trim_px': 0,
                                            'removed_white_borders': [], 'removed_detached_rings': 0}
         try:
-            silhouette, _, _ = find_silhouettes(rgba, grid)
+            silhouette, segmentation, _ = find_silhouettes(rgba, grid)
+            detect_tinted = segmentation['background'] == 'source_alpha'
         except ValueError:
             # A single large sticker may fill the canvas and still have
             # enough of its exterior visible for strip-only to work.
             silhouette = rgba[..., 3] >= 96
+            detect_tinted = False
         owners, _ = label_components(silhouette)
-        rims, replaced = strip_owner_rims(rgba, owners, max_trim)
+        rims, replaced = strip_owner_rims(rgba, owners, max_trim, detect_tinted=detect_tinted)
         vicinity = ndi.binary_dilation(rims, STRUCTURE, iterations=2)
         fringe = vicinity & (rgba[..., 3] < 96)
         labels, _ = label_components(rgba[..., 3] >= 96)
@@ -1415,9 +1417,10 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
             rgba[residue] = 0
             residue_pixels = int(residue.sum())
             log(f'Strip: removed {residue_pixels:,} pixels of leftover rim fringe')
+        review = cleanup_review({'replaced_white_borders': replaced})
         return Image.fromarray(rgba), {'stage': 'strip', 'removed_detached_rings': removed_rings,
                                        'removed_white_borders': replaced, 'max_trim_px': max_trim,
-                                       'removed_rim_fringe_pixels': residue_pixels}
+                                       'removed_rim_fringe_pixels': residue_pixels, 'review_note': review}
     if step == 'border':
         log(f'Border: adding {border}px pure-white die-cut outlines')
         if border == 0:
