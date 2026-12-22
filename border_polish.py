@@ -6,6 +6,238 @@ from skimage.morphology import convex_hull_image
 NEIGHBORS = np.ones((3, 3), dtype=bool)
 
 
+def straight_keyline(part, pale, dark, edge, *, baked_matte=False):
+    """Trace a long, thin printed keyline through small gaps in the ink."""
+    x = np.arange(part.shape[1])
+    ink = part & dark & (x >= edge[:, None] - 24)
+    leading = np.max(np.where(ink, x, -1), axis=1)
+    counts = np.bincount(leading[leading >= 0], minlength=part.shape[1])
+    # Antialiasing against the baked matte can move the line by a pixel.
+    line = (np.convolve(counts, [1, 2, 1], mode='same') if baked_matte else counts).argmax()
+    aligned = (leading >= 0) & (abs(leading - line) <= 1)
+    sample = aligned if baked_matte else leading == line
+    if sample.sum() < max(40, len(edge) * .25):
+        return line, np.zeros(len(edge), dtype=bool)
+    near, far = (3, 8) if baked_matte else (1, 5)
+    paper_inside = pale[:, max(0, line - far):max(0, line - near)]
+    if not paper_inside.size or paper_inside[sample].mean() < .90:
+        return line, np.zeros(len(edge), dtype=bool)
+    supported = ndi.binary_closing(aligned, np.ones(23, dtype=bool))
+    runs, _ = ndi.label(supported)
+    lengths = np.bincount(runs)
+    support = np.bincount(runs[aligned], minlength=len(lengths))
+    reliable = (lengths >= max(40, len(edge) * .25)) & (support >= .60 * lengths)
+    reliable[0] = False
+    return line, reliable[runs]
+
+
+def pale_overhang_at_keyline(part, pale, dark, edge, margin, *, baked_matte=False):
+    line, trace = straight_keyline(part, pale, dark, edge, baked_matte=baked_matte)
+    if not trace.any():
+        return np.zeros_like(part)
+    x = np.arange(part.shape[1])
+    distance = ndi.distance_transform_edt(~trace)
+    # Protect the outermost pixel of the actual keyline when the fitted
+    # position and the ink disagree by a pixel.
+    leading = line
+    if baked_matte:
+        ink = part & dark & (abs(x - line) <= 1)
+        leading = np.max(np.where(ink, x, line), axis=1)
+    cutoff = leading + margin + distance
+    excess = part & (x > cutoff[:, None])
+    safe = (edge - cutoff <= 24) & ~np.any(excess & ~pale, axis=1)
+    return excess & safe[:, None]
+
+
+def short_pale_tabs(part, pale, printed, edge, baseline):
+    """Trim small pale tabs between clean shoulders of a slanted print edge."""
+    tabs = np.zeros_like(part)
+    runs = np.flatnonzero(np.diff(np.r_[False, edge > baseline, False])).reshape(-1, 2)
+    x = np.arange(part.shape[1])
+    for start, stop in runs:
+        if start < 3 or stop + 3 >= len(edge) or stop - start > 42:
+            continue
+        rows = np.arange(start - 1, stop + 1)
+        shoulders = edge[[start - 1, stop]]
+        if shoulders.min() < 12 or abs(shoulders[1] - shoulders[0]) > .55 * (len(rows) - 1):
+            continue
+        line = np.rint(np.linspace(*shoulders, len(rows))[1:-1]).astype(np.intp)
+        depth = edge[start:stop] - line
+        if depth.max() < 2 or depth.max() > 14:
+            continue
+        evidence = (x >= line[:, None] - 3) & (x <= line[:, None] + 2)
+        if np.mean(np.any(printed[start:stop] & part[start:stop] & evidence, axis=1)) < .60:
+            continue
+        retained = np.max(np.where(part[start:stop] & ~pale[start:stop], x, -1), axis=1)
+        cut = np.maximum(line, retained)
+        tabs[start:stop] |= part[start:stop] & (x > cut[:, None])
+    return tabs
+
+
+def tabs_against_print(part, pale, printed, edge):
+    """Find short overhangs with a continuous printed edge underneath."""
+    x = np.arange(part.shape[1])
+    leading = np.max(np.where(part & printed & (x >= edge[:, None] - 14), x, -1), axis=1)
+    gap = edge - leading
+    backed = (leading >= 0) & (gap >= 3) & (gap <= 12)
+    result = np.zeros_like(part)
+    runs = np.flatnonzero(np.diff(np.r_[False, backed, False])).reshape(-1, 2)
+    for first, stop in runs:
+        if first < 1 or stop >= len(edge) or not 2 <= stop - first <= 20:
+            continue
+        trace = leading[first - 1:stop + 1]
+        if (trace < 0).any() or (abs(np.diff(trace)) > 2).any():
+            continue
+        if gap[first - 1] > 2 or gap[stop] > 2:
+            continue
+        # Keep a pixel of antialiasing immediately outside the printed edge.
+        excess = part[first:stop] & (x > leading[first:stop, None] + 1)
+        result[first:stop] = excess & np.all(~excess | pale[first:stop], axis=1)[:, None]
+    return result
+
+
+def pale_corner_tabs(member, pale, printed):
+    """Find small pale caps that extend beyond a visible printed corner."""
+    y, x = np.ogrid[-5:6, -5:6]
+    opened = ndi.binary_opening(member, x * x + y * y <= 25)
+    labels, count = ndi.label(member & ~opened, NEIGHBORS)
+    area = np.bincount(labels.ravel())
+    light = np.bincount(labels[pale], minlength=count + 1)
+    ink = np.bincount(labels[printed], minlength=count + 1)
+    caps = (area >= 8) & (area <= 120) & (light >= .92 * area) & (ink > 0)
+    caps[0] = False
+    return caps[labels] & pale
+
+
+def pale_edge_ridges(rgba, labels=None, margin=5, *, tabs_only=False, baked_matte=False):
+    """Find short pale protrusions along an otherwise continuous sticker edge."""
+    visible = rgba[..., 3] > 0
+    if labels is None:
+        labels, _ = ndi.label(visible, NEIGHBORS)
+    removed = np.zeros(visible.shape, dtype=bool)
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        member = labels[box] == index
+        if min(member.shape) < 50:
+            continue
+        rgb = rgba[box][..., :3]
+        low = rgb.min(axis=2)
+        chroma = np.ptp(rgb, axis=2)
+        pale = ((low >= 210) & (chroma <= 36)) | ((low >= 190) & (chroma <= 14))
+        dark = rgb.max(axis=2) < 125
+        printed = (rgb.max(axis=2) < 190) | (chroma >= 45)
+        keyline_cuts = []
+        for side in range(4):
+            part = np.rot90(member, side)
+            light = np.rot90(pale, side)
+            x = np.arange(part.shape[1])
+            edge = np.max(np.where(part, x, -1), axis=1)
+            baseline = ndi.grey_opening(edge, size=49)
+            tabs = short_pale_tabs(part, light, np.rot90(printed, side), edge, baseline)
+            if tabs_only:
+                # A faint gray line left by the old rim can sit outside the
+                # actual dark outline. Require a darker trace to back a cut.
+                residue = pale | ((low >= 160) & (chroma <= 22))
+                ink = (rgb.max(axis=2) < 160) | (chroma >= 45)
+                tabs |= tabs_against_print(part, np.rot90(residue, side), np.rot90(ink, side), edge)
+                removed[box] |= np.rot90(tabs, -side)
+                continue
+            depth = edge - baseline
+            # Follow the fitted edge up to the outermost printed pixel.
+            # A white halo beyond that point can still be removed.
+            printed_edge = np.max(np.where(part & ~light, x, -1), axis=1)
+            cutoff = np.maximum(baseline, printed_edge)
+            excess = part & (x > cutoff[:, None])
+            shallow = (depth >= 2) & (depth <= 16) & (baseline >= 16)
+            smooth = (ndi.maximum_filter1d(baseline, size=15) -
+                      ndi.minimum_filter1d(baseline, size=15)) <= 3
+            runs, count = ndi.label(depth > 0)
+            lengths = np.bincount(runs)
+            steps = np.abs(np.diff(edge, prepend=edge[0])) >= 2
+            stepped = steps | np.r_[steps[1:], False]
+            abrupt = np.bincount(runs[stepped], minlength=count + 1) > 0
+            short = (runs > 0) & abrupt[runs] & (lengths[runs] <= min(42, part.shape[0] * .5))
+            safe = short & (smooth | (lengths[runs] <= 16))
+            trim = shallow & safe
+            trim |= ndi.binary_dilation(trim, iterations=2) & safe & (depth == 1)
+            # A row of equally spaced pale teeth is a checker fringe when the
+            # underlying edge is straight. Fit through the gaps in one pass.
+            starts = np.flatnonzero((runs > 0) & (runs != np.r_[0, runs[:-1]]))
+            ends = np.flatnonzero((runs > 0) & (runs != np.r_[runs[1:], 0])) + 1
+            if len(starts) >= 3:
+                peaks = ndi.maximum(depth, runs, index=np.arange(1, count + 1))
+                centers = (starts + ends) / 2
+                spacing = np.diff(centers)
+                regular = (spacing >= 18) & (spacing <= 52)
+                train = (regular[:-1] & regular[1:] &
+                         (abs(spacing[:-1] - spacing[1:]) <= 5))
+                supported = np.convolve(train, [1, 1, 1], mode='full') > 0
+                accepted = np.r_[False, supported & (peaks >= 4) & (peaks <= 16)]
+                trim |= accepted[runs] & (depth > 0) & (baseline >= 16)
+            # A lone pale nub can also sit at the pole of a continuous curve.
+            # Require the entire protrusion to be unprinted before a longer cut.
+            unprinted = ~np.any(part & (x > baseline[:, None]) & ~light, axis=1)
+            trim |= short & smooth & unprinted & (depth <= 22) & (depth > 16) & (baseline >= 16)
+            keyline = pale_overhang_at_keyline(part, light, np.rot90(dark, side), edge, margin,
+                                              baked_matte=baked_matte)
+            if baked_matte and keyline.any():
+                keyline_cuts.append(np.rot90(keyline, -side))
+            cut = (excess & trim[:, None]) | keyline
+            removed[box] |= np.rot90(cut | tabs, -side)
+        if tabs_only:
+            removed[box] |= pale_corner_tabs(member, pale, printed)
+        if removed[box].any():
+            remainder, count = ndi.label(member & ~removed[box], NEIGHBORS)
+            if count > 1:
+                largest = np.bincount(remainder.ravel())[1:].argmax() + 1
+                chips = (remainder > 0) & (remainder != largest)
+                if baked_matte and chips.sum() <= .01 * member.sum() and np.all(pale[chips]):
+                    removed[box] |= chips
+                else:
+                    removed[box] &= ~member
+                    # A shape-based candidate may conflict with a supported
+                    # keyline elsewhere on this sticker. Keep independent
+                    # source-line cuts that leave the silhouette connected.
+                    for keyline in keyline_cuts:
+                        candidate = removed[box] | keyline
+                        if ndi.label(member & ~candidate, NEIGHBORS)[1] == 1:
+                            removed[box] = candidate
+    return removed
+
+
+def finish_straight_keylines(rgba, width):
+    """Make the exterior white margin uniform along a proven straight cut."""
+    member = rgba[..., 3] > 0
+    rgb = rgba[..., :3]
+    alpha = rgba[..., 3]
+    pale = (rgb.min(axis=2) >= 210) & (np.ptp(rgb, axis=2) <= 36)
+    ink = rgb.max(axis=2) < 125
+    fill = np.zeros_like(member)
+    trim = np.zeros_like(member)
+    for side in range(4):
+        part = np.rot90(member, side)
+        x = np.arange(part.shape[1])
+        edge = np.max(np.where(part, x, -1), axis=1)
+        line, trace = straight_keyline(part, np.rot90(pale, side), np.rot90(ink, side), edge)
+        if not trace.any():
+            continue
+        target = min(part.shape[1] - 1, line + width)
+        nicks = trace & (edge >= line - 1) & (target - edge <= 6)
+        opacity = np.rot90(alpha, side)
+        pale_edge = np.rot90(pale, side)
+        unprinted = (opacity == 0) | ((opacity < 255) & pale_edge)
+        additions = (nicks[:, None] & (x > line) & (x >= edge[:, None] - 1) &
+                     (x <= target) & unprinted)
+        fill |= np.rot90(additions, -side)
+        excess = part & (x > target)
+        safe = trace & (edge - target <= 16) & ~np.any(excess & ~pale_edge, axis=1)
+        trim |= np.rot90(excess & safe[:, None], -side)
+    fill &= ~trim
+    if (trim | fill).any() and ndi.label((member & ~trim) | fill, NEIGHBORS)[1] != 1:
+        trim[:] = False
+        fill[:] = False
+    return trim, fill
+
+
 def antialiased_coverage(silhouette):
     coverage = ndi.gaussian_filter(silhouette.astype(np.float32), 1.15, mode='constant')
     alpha = np.rint(255 * np.clip((coverage - .34) / .32, 0, 1)).astype(np.uint8)
@@ -96,7 +328,8 @@ def smooth_rough_rim(tile, footprint, silhouette, width):
     return fit_white_outline(tile, footprint, width + .5, 3.2, canonical=True)
 
 
-def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6, polish_rough=False):
+def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6, polish_rough=False,
+                minimum_width=0):
     """Antialias a short-scale contour while retaining the artwork and interior holes."""
     alpha = tile[..., 3]
     silhouette = ndi.binary_fill_holes(alpha >= 128, NEIGHBORS)
@@ -107,8 +340,9 @@ def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6, polish_rou
         wide = smooth_wide_rim(tile, protected, width)
         if wide is not None:
             return wide
-    edge = ndi.binary_dilation(silhouette, NEIGHBORS, iterations=2)
-    edge &= ~ndi.binary_erosion(silhouette, NEIGHBORS, iterations=2)
+    reach = 3 if force and scale >= 3 else 2
+    edge = ndi.binary_dilation(silhouette, NEIGHBORS, iterations=reach)
+    edge &= ~ndi.binary_erosion(silhouette, NEIGHBORS, iterations=reach)
     exterior = edge & ~protected
     pinholes = rim_pinholes(alpha, protected)
     if not force and not pinholes.any():
@@ -121,6 +355,9 @@ def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6, polish_rou
             return tile, 0
     coverage = ndi.gaussian_filter(silhouette.astype(np.float32), scale, mode='constant')
     smooth_shape = np.where(exterior, coverage >= .5, silhouette)
+    if minimum_width:
+        minimum = ndi.binary_dilation(protected, NEIGHBORS, iterations=minimum_width)
+        smooth_shape |= minimum & exterior
     smoothed = antialiased_coverage(smooth_shape)
     changed = exterior & (smoothed != alpha)
     if not changed.any() and not pinholes.any():
@@ -199,6 +436,60 @@ def estimate_white_rim(rgba):
         return None
     low, typical, high = np.percentile(np.concatenate(samples), [10, 50, 90])
     return round(low), round(typical), round(high), len(samples)
+
+
+def finished_white_sheet(rgba, width, max_trim):
+    """Recognize a smooth, already rebuilt rim before inferring sticker splits."""
+    from silhouette import strip_owner_rims
+
+    if width < 3:
+        return None
+    visible = rgba[..., 3] > 0
+    if not visible.any() or visible.all():
+        return None
+    labels, count = ndi.label(visible, NEIGHBORS)
+    if count > 32:
+        return None
+    rim_pixels = 0
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        member = labels[box] == index
+        tile = rgba[box]
+        solid = member & (tile[..., 3] >= 128)
+        white = np.all(tile[..., :3] == 255, axis=2)
+        ink = ndi.binary_opening(solid & ~white, NEIGHBORS)
+        exterior = ndi.binary_fill_holes(np.pad(solid, 1), NEIGHBORS)
+        silhouette = exterior[1:-1, 1:-1]
+        # Low alpha within the perimeter belongs to the artwork. Only
+        # inspect the outside transition when certifying the finished rim.
+        if not ink.any() or not white[member & ~silhouette].all():
+            return None
+        depth = ndi.distance_transform_cdt(exterior, metric='chessboard')[1:-1, 1:-1]
+        shell = solid & (depth <= width - 1)
+        if not white[shell].all():
+            return None
+        widths = ndi.distance_transform_cdt(~ink, metric='chessboard')[depth == 1]
+        if np.percentile(widths, 25) != width:
+            return None
+        field = signed_edge_distance(silhouette)
+        edge = abs(field) <= 1.5
+        deviations = abs(field - ndi.gaussian_filter(field, 2.7))
+        uneven = edge & (deviations >= .8)
+        if np.count_nonzero(uneven) >= 12:
+            # Sharp corners create small, isolated peaks in this test.
+            # Repeated teeth or a longer ridge should still be reworked.
+            clusters, number = ndi.label(ndi.binary_dilation(uneven, NEIGHBORS, iterations=2), NEIGHBORS)
+            if number > 12 or any(max(s.stop - s.start for s in box) > 14
+                                  for box in ndi.find_objects(clusters)):
+                return None
+        rim_pixels += int(np.count_nonzero(member & white & (depth <= width)))
+    # A finished-looking white outline can cover an older cream or dark
+    # rim. Check for a second verified layer before keeping the contour.
+    owners = np.where(rgba[..., 3] >= 96, labels, 0)
+    _, existing = strip_owner_rims(rgba, owners, max_trim, detect_tinted=True)
+    if any(item.get(key) for item in existing
+           for key in ('off_white_rim_pixels', 'tinted_rim_pixels', 'layered_rim_pixels')):
+        return None
+    return labels, count, rim_pixels
 
 
 def redraw_existing_contour(tile, artwork, width):
@@ -309,10 +600,18 @@ def polish_sheet(rgba, width, gap, max_trim):
     visible = rgba[..., 3] > 0
     if visible.all() or not visible.any():
         raise ValueError('Polishing needs a transparent PNG with visible stickers.')
+    ridges = pale_edge_ridges(rgba)
+    if ridges.any():
+        rgba = rgba.copy()
+        rgba[ridges] = 0
+        visible &= ~ridges
     labels, count = ndi.label(visible, NEIGHBORS)
     if width:
         recovered = polish_through_faint_fringe(rgba, gap, max_trim, labels)
         if recovered is not None:
+            _, details = recovered
+            details['pale_edge_ridge_pixels_removed'] = int(ridges.sum())
+            details['polished_pixels'] += int(ridges.sum())
             return recovered
     areas = np.bincount(labels.ravel())
     largest = areas[1:].max()
@@ -335,7 +634,8 @@ def polish_sheet(rgba, width, gap, max_trim):
         if finished:
             action, reason = 'keep', 'verified smooth white exterior'
         elif action == 'keep':
-            candidate, polished = smooth_edge(tile, artwork, width=width, polish_rough=True)
+            candidate, polished = smooth_edge(tile, artwork, width=width, polish_rough=True,
+                                              force=bool(ridges[region].any()))
             if polished:
                 others = (result[region][..., 3] > 0) & ~member
                 blocked = ndi.binary_dilation(others, NEIGHBORS, iterations=gap)
@@ -349,12 +649,25 @@ def polish_sheet(rgba, width, gap, max_trim):
                     action, reason, polished = 'skip', 'polishing would split the component', 0
         else:
             action = 'skip'
+        if width:
+            canvas = result[region]
+            # Other stickers and existing spacing are outside the permissible fill.
+            others = (labels[region] != 0) & ~member
+            own_tile = np.where(~others[..., None], canvas, 0)
+            trim, fill = finish_straight_keylines(own_tile, width)
+            fill &= ~ndi.binary_dilation(others, NEIGHBORS, iterations=gap)
+            if (trim | fill).any():
+                canvas[trim] = 0
+                canvas[fill] = 255
+                polished += int((trim | fill).sum())
+                action, reason = 'polish', 'smoothed the white margin along the printed cut line'
         actions.append({'source_label': index, 'action': action, 'reason': reason,
                         'polished_pixels': polished})
     if ndi.label(result[..., 3] > 0, NEIGHBORS)[1] != count:
         raise RuntimeError('Polishing changed the number of visible components.')
     details = {'stage': 'polish', 'border_actions': actions,
-               'polished_pixels': sum(item['polished_pixels'] for item in actions)}
+               'pale_edge_ridge_pixels_removed': int(ridges.sum()),
+               'polished_pixels': int(ridges.sum()) + sum(item['polished_pixels'] for item in actions)}
     skipped = [item for item in actions if item['action'] == 'skip']
     if skipped:
         reasons = ', '.join(dict.fromkeys(item['reason'] for item in skipped))

@@ -45,7 +45,7 @@ Use one mode per run. The individual cleanup stages keep the source canvas dimen
 | Prepare a sheet for cutting | Default or `--step all` | Runs background removal, border cleanup, separation, and layout verification. |
 | Smooth an existing white rim | `--polish-only`, `--polish`, or `--step polish` | Smooths rough exterior edges on a transparent PNG and keeps stickers in place. Rims that need more work are reported. |
 | Remove stray pale pixels | `--cleanup` or `--step cleanup` | Removes shallow pale fringe and nearby specks on an already-transparent PNG. |
-| Remove the background | `--background-only` or `--step background` | Isolates the stickers and makes the background transparent. |
+| Remove the background | `--background-only` or `--step background` | Makes the detected background transparent while keeping the existing rims and layout. Touching rims can trap opaque background in the gaps between stickers. |
 | Strip old die-cut borders | `--strip-only` or `--step strip` | Removes detected rims and nearby rim residue, leaving bare artwork. |
 | Add white die-cut borders | `--border-only` or `--step border` | Adds white outlines to the current artwork. |
 | Separate stickers | `--separate-only` or `--step separate` | Runs the separation stage on its own. |
@@ -76,7 +76,7 @@ Use one mode per run. The individual cleanup stages keep the source canvas dimen
 | Option | What it does |
 | --- | --- |
 | `--copy` | Saves `name-clean.png` alongside the input. If that output exists, the command leaves it in place. |
-| `--plan` | Prints the planned operation and writes no files. |
+| `--plan` | Shows what runs in order and prints copyable commands for standalone passes. Run it without a filename for a quick flag reference. It writes no files. |
 | `--debug` | Writes a `name-report.json` with sticker counts, border decisions, and review details. |
 | `--verbose` | Shows each stage and surfaces smaller changes during review. |
 | `--revert` | Restores the newest in-place backup for a file. Add `--plan` to see which backup would be restored. |
