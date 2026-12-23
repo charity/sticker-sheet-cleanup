@@ -38,23 +38,65 @@ If cleanup warns about a split or a converted non-white rim, compare that area w
 
 ## Choose the pass you need
 
-Use one mode per run. The individual cleanup stages keep the source canvas dimensions.
+For a step-by-step rebuild, identify the sticker shapes first and do layout after stripping.
+
+| What you want | Flag | What it does |
+| --- | --- | --- |
+| Clear the background and identify the stickers | `--make-transparent` | Runs `--strip-background`, then identifies and counts sticker shapes. |
+| Recover bare sticker artwork | `--strip-rims` | Samples rim width separately for each sticker. Removes a continuous band where the samples agree, and clears supported pale spikes and stray outlines. |
+| Preview the cut mask | `--cut-mask` | Saves a same-size `-cut-mask.png` with removed pixels in white. Previews `--strip-rims` by default and accepts `--cut` for a fixed-width cut. |
+| Lay out the bare artwork | `--layout` | Fits the existing arrangement onto a 7:4 canvas. Keeps positions where possible and opens space for the new rims as needed. |
+| Add finished white rims | `--add-rims` | Builds and smooths white rims from the artwork edges in place. Use the same border width and gap as `--layout`. |
+| Add a rim to one sticker | `--add-rims --sticker N` | Adds a white rim in place to that sticker. Use `--plan` to see the sticker numbers. |
+| Add a gray printed keyline | `--keyline PIXELS` | Recolors the outer edge of an existing white rim. Accepts any positive width, warns above 5 px, and reports the applied width if the rim is narrower. Add `--sticker N` for a single sticker. |
+| Lay out the artwork and add rims in one run | `--layout --add-rims` | Runs layout first and saves the rimmed result. |
+| Make a fixed cut on a selected sticker | `--sticker N --cut PIXELS` | Cuts the outer edge by an exact amount, including any artwork in that band. Leaves unlisted stickers and interior holes alone. |
+| Make the same fixed cut on every sticker | `--cut PIXELS` | Applies the given width to every sticker on the sheet. |
+
+For layout commands, `--plan` draws the numbered output positions and canvas dimensions from a read-only run of the same layout.
+The full cleanup plan also prints a copy-ready `--anchors` list in sticker-number order. The coordinates are measured in the source image, with `[0, 0]` at the top-left and `[1, 1]` at the bottom-right.
+
+### Border strategies
+
+| Strategy | Behavior |
+| --- | --- |
+| `radiate` (default) | Find the artwork edge and build the new rim outward by the requested width. Clear old material outside the new rim while preserving neighboring stickers. |
+| `extend` | Build outward from the current visible edge, including any existing rim. |
+
+Use `--border-strategy` with `--border` or `--add-rims` to select a strategy.
+
+### Rim removal methods
+
+- **Extrapolate over white.** Measure the rim against contrasting artwork and carry that width across a white panel that shares the rim color.
+- **Trace the rim swatch.** Follow a distinguishable rim color within the measured width.
+- **Follow an opacity change.** Find a consistent change in opacity between the print and a translucent rim.
+- **Follow a printed keyline.** Use a closed line already printed around the artwork as evidence for the inside edge of a separate pale rim.
+- **Cut a fixed width.** Use `--sticker N --cut PIXELS` for one sticker or `--cut PIXELS` for all of them. The cut removes every pixel in the selected band, including artwork.
+
+The staged rebuild checks each result before advancing. Background removal must leave visible artwork on transparency. Rim stripping checks the number of separated stickers when you provide `--expects` or `--grid`. Layout verifies the requested clearance. Rim rendering preserves the artwork and saves with a warning if rims touch, overlap, or leave a smaller gap. If another check fails, processing stops before saving that result. For an uncertain split, use `--plan` to inspect the proposed numbering. A grid supplies the intended row counts, and full cleanup also accepts one `--anchors` center per sticker for a difficult join.
+
+The default run handles the full workflow. The older individual passes are also available.
 
 | What you want | Flag | What it does |
 | --- | --- | --- |
 | Prepare a sheet for cutting | Default or `--step all` | Runs background removal, border cleanup, separation, and layout verification. |
-| Smooth an existing white rim | `--polish-only`, `--polish`, or `--step polish` | Smooths rough exterior edges on a transparent PNG and keeps stickers in place. Rims that need more work are reported. |
-| Remove stray pale pixels | `--cleanup` or `--step cleanup` | Removes shallow pale fringe and nearby specks on an already-transparent PNG. |
-| Remove the background | `--background-only` or `--step background` | Makes the detected background transparent while keeping the existing rims and layout. Touching rims can trap opaque background in the gaps between stickers. |
-| Strip old die-cut borders | `--strip-only` or `--step strip` | Removes detected rims and nearby rim residue, leaving bare artwork. |
-| Add white die-cut borders | `--border-only` or `--step border` | Adds white outlines to the current artwork. |
-| Separate stickers | `--separate-only` or `--step separate` | Runs the separation stage on its own. |
+| Smooth an existing white rim | `--polish` or `--step polish` | Smooths rough white rims in place on a transparent PNG, trimming ridges and filling small defects. Rims that need more work are reported. |
+| Remove leftover edge residue | `--cleanup` or `--step cleanup` | Clears pale fringe, detached outlines, and specks from an already-transparent PNG. |
+| Remove the background | `--strip-background` or `--step background` | Makes the detected background transparent while keeping the existing rims and layout. Touching rims can trap opaque background in the gaps between stickers. |
+| Remove the background and old rims | `--strip` or `--step strip` | Runs `--strip-background` followed by `--strip-rims` on the current canvas. |
+| Add white die-cut borders | `--border` or `--step border` | Rebuilds white outlines from the artwork edge in place. Use `--step border --border N` for a custom width. |
+| Separate stickers | `--split` or `--step separate` | Runs the separation stage on its own to open transparent gaps. |
 | Measure existing borders | `--measure-border` | Prints the approximate white rim thickness in pixels, with a range when it varies. Takes transparent PNGs and writes no files. The aliases are `--measure-borders`, `--measure`, `--check-borders`, and `--check`. |
 
 ```bash
-.venv/bin/python sheet_cleanup.py --polish-only --copy "my stickers.png"
-.venv/bin/python sheet_cleanup.py --measure-border "my stickers.png"
+.venv/bin/python sheet_cleanup.py --make-transparent --copy "my stickers.png"
+.venv/bin/python sheet_cleanup.py --strip-rims --expects 8 "my stickers-clean.png"
+.venv/bin/python sheet_cleanup.py --layout --border 5 --gap 5 "my stickers-clean.png"
+.venv/bin/python sheet_cleanup.py --add-rims --border 5 --gap 5 "my stickers-clean.png"
+.venv/bin/python sheet_cleanup.py --sticker 2 --cut 5 --sticker 7 --cut 3 --grid 3.3.2 --plan "my stickers-clean.png"
 ```
+
+Sticker numbers run left to right, then top to bottom. For a manual cut, use a transparent sheet with separate stickers. Supply `--grid` if the rows are uneven. `--plan` draws an ASCII layout and shows the selected cut widths without writing files. Drop `--plan` to apply the cuts.
 
 ## Control the border and the cut
 
@@ -63,11 +105,13 @@ Use one mode per run. The individual cleanup stages keep the source canvas dimen
 | `--border N` | Width of a new white rim in pixels. Default `5`, range `0–24`. Use `0` to skip adding a new rim. |
 | `--gap N` | Preferred transparent clearance between stickers in pixels. Default `5`, range `3–100`. Full cleanup can retry with a 3-pixel minimum when the preferred gap cannot fit. |
 | `--max-trim N` | Maximum old-rim removal in pixels. Default `24`, range `0–24`. Use `0` to disable detected rim stripping in that pass. |
-| `--grid CxR` | Known columns and rows for touching stickers, such as `--grid 4x2`. Use it when the layout is regular and automatic separation misses a join. |
-| `--anchors JSON` | One `[x,y]` point inside each sticker, expressed as fractions of the image width and height from the top-left corner. Use it for uneven layouts or ambiguous joins. It requires full cleanup and runs separately from `--grid`. |
+| `--expects N` | Require exactly this many separate stickers. On a mismatch, the command reports the actual count and leaves the input and destination untouched. |
+| `--grid LAYOUT` | Guide separation using rows first. `3x2` means three rows of two stickers. `3.4.3` means rows of three, four, and three from top to bottom. If you also pass `--expects`, the counts must agree. |
+| `--anchors JSON` | One `[x,y]` point inside each sticker, expressed as fractions of the image width and height from the top-left corner. Use it for ambiguous joins when row counts alone are insufficient. It requires full cleanup and runs separately from `--grid`. |
 
 ```bash
-.venv/bin/python sheet_cleanup.py --copy --grid 4x2 "eight stickers.png"
+.venv/bin/python sheet_cleanup.py --copy --expects 8 --grid 3.3.2 "eight stickers.png"
+.venv/bin/python sheet_cleanup.py --copy --grid 2x4 "two rows of four.png"
 .venv/bin/python sheet_cleanup.py --copy --anchors '[[0.23,0.25],[0.74,0.25],[0.50,0.72]]' "three stickers.png"
 ```
 
@@ -79,15 +123,16 @@ Use one mode per run. The individual cleanup stages keep the source canvas dimen
 | `--plan` | Shows what runs in order and prints copyable commands for standalone passes. Run it without a filename for a quick flag reference. It writes no files. |
 | `--debug` | Writes a `name-report.json` with sticker counts, border decisions, and review details. |
 | `--verbose` | Shows each stage and surfaces smaller changes during review. |
-| `--revert` | Restores the newest in-place backup for a file. Add `--plan` to see which backup would be restored. |
-| `--help` or `-h` | Prints the built-in command reference. |
+| `--revert [N]` or `revert [N]` | Steps back through `N` in-place backups and consumes those backups. The default is one step. Add `--plan` to preview the restore and which backups it would consume. |
+| `--version` | Prints the installed build identifier. |
+| `--help` or `-h` | Prints the command reference. Combine with any flag for focused help, such as `--grid --help`. |
 
 Pass one or more PNGs, or a directory to process its top-level PNGs. In-place cleanup saves the original bytes under `.originals/`. Backups start at `name-orig.png` and later versions use `name-orig.2.png`, `name-orig.3.png`, and so on.
 
 ```bash
 .venv/bin/python sheet_cleanup.py --plan ./sheets
 .venv/bin/python sheet_cleanup.py --copy ./sheets
-.venv/bin/python sheet_cleanup.py --revert --plan "my stickers.png"
+.venv/bin/python sheet_cleanup.py --revert 2 --plan "my stickers.png"
 ```
 
 ## Test the CLI
