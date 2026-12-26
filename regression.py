@@ -97,7 +97,10 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=N
                 keys = ('background', 'segmentation', 'bridged_fragments', 'bridge_pixels',
                         'source_deep_pixels_omitted', 'source_deep_pale_pixels_omitted',
                         'retained_artwork_rgba_preserved', 'replaced_white_borders', 'border_actions',
-                        'separation_pixels', 'review_note', 'guided_trim_pixels')
+                        'separation_pixels', 'review_note', 'guided_trim_pixels',
+                        'verified_artwork_pixels', 'changed_artwork_pixels', 'unowned_exterior_pixels',
+                        'nonwhite_added_rim_pixels', 'measured_minimum_gap_px',
+                        'rim_width_p10_p90_by_artwork', 'background_omitted_dark_pixels')
                 row['details'] = {key: details[key] for key in keys if key in details}
     except subprocess.TimeoutExpired:
         row['error'] = f'timed out after {timeout}s'
@@ -114,6 +117,8 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=N
         and row.get('canvas_ok') and row.get('transparent')
         and (row.get('gap') is None or row['gap'] >= 3)
         and row['nonwhite_rim'][shell_depth] == 0
+        and not any(row.get('details', {}).get(key, 0)
+                    for key in ('changed_artwork_pixels', 'unowned_exterior_pixels', 'nonwhite_added_rim_pixels'))
     )
     if expected == 0:
         row['geometry_pass'] = (

@@ -1652,7 +1652,7 @@ def remove_checkerboard_projections(rgb, mask):
     return cleaned
 
 
-def object_mask(rgba, allow_grid=True):
+def object_mask(rgba, allow_grid=True, *, allow_edge_padding=True):
     alpha = rgba[..., 3]
     rgb = rgba[..., :3]
     low_alpha = alpha < 96
@@ -1689,8 +1689,21 @@ def object_mask(rgba, allow_grid=True):
     edges = (mask[0], mask[-1], mask[:, 0], mask[:, -1])
     edge_fraction = max(side.mean() for side in edges)
     if kind in ('checkerboard_grid', 'pale_checkerboard') and (edge_fraction > .48 or mask.mean() > .80):
-        return object_mask(rgba, allow_grid=False)
+        return object_mask(rgba, allow_grid=False, allow_edge_padding=allow_edge_padding)
     if edge_fraction > .70:
+        edge = np.concatenate((rgb[0], rgb[-1], rgb[1:-1, 0], rgb[1:-1, -1]))
+        swatch = np.median(edge, axis=0)
+        if (allow_edge_padding and kind in ('solid', 'near_white_solid') and swatch.min() >= 220
+                and np.mean(np.max(np.abs(edge - swatch), axis=1) <= 9) >= .65):
+            margin = 20
+            padded = np.empty((rgba.shape[0] + 2 * margin, rgba.shape[1] + 2 * margin, 4), dtype=np.uint8)
+            padded[...] = (*swatch.astype(np.uint8), 255)
+            padded[margin:-margin, margin:-margin] = rgba
+            recovered, _ = object_mask(padded, allow_grid=False, allow_edge_padding=False)
+            cropped = recovered[margin:-margin, margin:-margin]
+            _, bodies = components(cropped, max(36, round(cropped.size * .012)))
+            if len(bodies) >= 2:
+                return cropped, kind
         raise ValueError('Foreground fills a canvas edge; could not identify a sticker sheet')
     if not .04 < mask.mean() < .93:
         raise ValueError('Could not isolate the sheet background')
@@ -2895,8 +2908,79 @@ def fill_checker_gaps(rgba, owners):
         owners[region][restored] = index
 
 
+def separate_light_matte(rgba, reference, *, expected=None):
+    """Find independent silhouettes on a measured, uniform light canvas."""
+    rgb = rgba[..., :3].astype(np.int16)
+    edge = np.concatenate((rgb[0], rgb[-1], rgb[1:-1, 0], rgb[1:-1, -1]))
+    color = np.median(edge, axis=0)
+    spread = np.max(np.abs(edge - color), axis=1)
+    if color.min() < 205 or np.mean(spread <= 6) < .92:
+        return None
+    delta = np.max(np.abs(rgb - color), axis=2)
+    substantial = max(100, round(reference.size * .012))
+    firm = reference & (delta >= 65)
+    if not firm.any():
+        return None
+    _, baseline = components(reference, substantial)
+    best = None
+    threshold = max(6, int(np.percentile(spread, 95)) + 3)
+    for level in (threshold, max(12, threshold + 3), max(24, threshold + 8)):
+        support = (delta >= level) & reference
+        for opening in (1, 2):
+            visible = ndi.binary_fill_holes(ndi.binary_opening(support, EIGHT, iterations=opening), EIGHT)
+            labels, ids = components(visible, substantial)
+            if len(ids) <= len(baseline) or expected is not None and len(ids) != expected:
+                continue
+            sizes = np.bincount(labels.ravel())[ids]
+            if sizes.max() > 1.9 * np.median(sizes):
+                continue
+            candidate = np.isin(labels, ids)
+            missing = int(np.count_nonzero(firm & ~candidate))
+            # A good matte split can remove a few edge pixels. A missing
+            # printed panel or a detached figure invalidates the candidate.
+            if missing > max(32, .003 * firm.sum()):
+                continue
+            score = (len(ids), -missing, int(candidate.sum()))
+            if best is None or score > best[0]:
+                best = (score, candidate)
+    if best is None:
+        return None
+    score, candidate = best
+    return candidate, score[0], -score[1]
+
+
+def restore_dark_foreground(rgb, foreground, owners):
+    """Reclaim substantial dark ink removed by a color-only segmentation."""
+    dark = foreground & (rgb.max(axis=2) < 150)
+    ink, _ = ndi.label(dark, EIGHT)
+    for label, box in enumerate(ndi.find_objects(ink), 1):
+        if min(side.stop - side.start for side in box) < 12:
+            continue
+        region = tuple(slice(max(side.start - 4, 0), min(side.stop + 4, limit))
+                       for side, limit in zip(box, dark.shape))
+        member = ink[region] == label
+        local = owners[region]
+        omitted = np.count_nonzero(member & (local == 0))
+        if omitted < max(150, .10 * member.sum()):
+            continue
+        near_ink = ndi.binary_dilation(member, EIGHT, iterations=3)
+        seeds = np.bincount(local[near_ink])
+        seeds[0] = 0
+        if not seeds.any():
+            continue
+        owner = seeds.argmax()
+        if seeds[owner] < max(12, .85 * seeds.sum()):
+            continue
+        fill = ndi.binary_fill_holes(member, EIGHT) & foreground[region]
+        other = (local != owner) & (local != 0)
+        fill &= ~ndi.binary_dilation(other, EIGHT)
+        attached = ndi.binary_propagation(local == owner, EIGHT, mask=fill | (local == owner))
+        local[attached & (local == 0)] = owner
+
+
 def preserve_opaque_split_artwork(rgb, foreground, owners):
-    """Use accepted color silhouettes as markers when they omit interior ink."""
+    """Recover the original print under a color mask; keep the inferred ownership."""
+    revised = owners.copy()
     labels, _ = ndi.label(foreground, EIGHT)
     sizes = np.bincount(labels.ravel())
     seeded = np.bincount(labels[owners > 0], minlength=len(sizes))
@@ -2906,15 +2990,12 @@ def preserve_opaque_split_artwork(rgb, foreground, owners):
     missing = domain & (owners == 0)
     ink = (rgb.min(axis=2) < 191) | (np.ptp(rgb, axis=2) > 64)
     interior = ndi.binary_erosion(domain, EIGHT, iterations=4)
-    if np.count_nonzero(missing & ink & interior) < max(150, round(.002 * domain.sum())):
-        return owners, 0
-
-    # Keep touching pixels assigned to one sticker or the other. Layout
-    # creates the transparent gutter between the resulting independent tiles.
-    domain |= owners > 0
-    distance = ndi.distance_transform_edt(domain)
-    restored = watershed(-distance, owners, mask=domain, connectivity=EIGHT)
-    return restored, int(np.count_nonzero(missing & (restored > 0)))
+    if np.count_nonzero(missing & ink & interior) >= max(150, round(.002 * domain.sum())):
+        domain |= owners > 0
+        distance = ndi.distance_transform_edt(domain)
+        revised = watershed(-distance, revised, mask=domain, connectivity=EIGHT)
+    restore_dark_foreground(rgb, foreground, revised)
+    return revised, int(np.count_nonzero((owners == 0) & (revised > 0)))
 
 
 def trim_joined_rim_residue(rgba, core, width):

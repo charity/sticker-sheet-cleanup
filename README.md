@@ -128,6 +128,7 @@ Sticker numbers run left to right, then top to bottom. For a manual cut, use a t
 | `--copy` | Saves `name-clean.png` alongside the input. If that output exists, the command leaves it in place. |
 | `--plan` | Shows what runs in order and prints copyable commands for standalone passes. Run it without a filename for a quick flag reference. It writes no files. |
 | `--debug` | Writes a `name-report.json` with sticker counts, border decisions, and review details. |
+| `--checkpoints DIRECTORY` | Saves full-cleanup stage images, masks, and measurements. Rerun with the same input and options to resume. |
 | `--verbose` | Shows each stage and surfaces smaller changes during review. |
 | `--revert [N]` or `revert [N]` | Steps back through `N` in-place backups and consumes those backups. The default is one step. Add `--plan` to preview the restore and which backups it would consume. |
 | `--version` | Prints the installed build identifier. |
@@ -150,3 +151,23 @@ The CLI tests create their own inputs.
 ```
 
 The real-image regression runner uses a separate set of PNG fixtures. If you have the fixtures, place them in `regression-inputs/` and use the commands in the [regression notes](https://github.com/charity/sticker-sheet-cleanup/blob/build-029-candidate/REGRESSION.md).
+
+
+### Inspecting and resuming cleanup
+
+```sh
+python sheet_cleanup.py --copy --debug --checkpoints "./cleanup-review" "my stickers.png"
+```
+
+Each input and set of cleanup options has its own checkpoint directory.
+Stage images and JSON are written as each stage is verified. The owner-mask
+arrays store the sticker IDs used during placement and rim rendering.
+Change overlays show removed pixels in magenta and added pixels in cyan.
+A seam image is included when cleanup identifies a specific join.
+
+Rerun with the same source and options to resume from the last usable
+checkpoint. A different source or different cleanup options start a new
+sequence. The debug report records each artwork translation, measured rim
+width and gap, changes to retained artwork, and unexpected pixels outside
+the verified silhouettes. Gap measurements may be absent when the nearest
+neighbor falls beyond the search distance recorded in the same report.

@@ -14,12 +14,15 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
 
+from artwork_masks import ArtworkMasks, remove_export_haze
 from border_polish import antialiased_coverage, new_rim_pinholes, rim_surface_defects
 from regression import measure
 from sheet_cleanup import (arrange, cleanup_review, cleanup_stamp, execute_pipeline, number_sticker_boxes,
-                           print_numbered_layout, run_planned_cleanup, run_stage, verify_stripped_artwork)
+                           nudge_touching_sticker, print_numbered_layout, run_planned_cleanup,
+                           run_stage, verify_stripped_artwork)
 from silhouette import (detached_contour_fringe, exterior_rim_only, find_silhouettes, grid_markers, perimeter_artwork, recover_curved_checkerboard_edges,
                         recover_straight_checkerboard_edges, remove_checkerboard_projections,
+                        preserve_opaque_split_artwork, separate_light_matte,
                         separation_details, shared_white_rims, split_baked_dark_gutters, split_pale_joins,
                         split_translucent_rim_join,
                         strip_neutral_rim_from_tinted_paper, strip_patchy_panel_rim, strip_uneven_white_rim,
@@ -72,6 +75,109 @@ class CleanupTests(unittest.TestCase):
         self.assertGreaterEqual(qa['gap'], 3)
         # A smoothed corner can be one pixel shallower than the nominal rim.
         self.assertEqual(qa['nonwhite_rim'][border - 1], 0, qa)
+
+    def test_export_haze_breaks_faint_join_without_losing_soft_artwork(self):
+        rgba = np.zeros((100, 170, 4), dtype=np.uint8)
+        rgba[20:80, 20:66] = (75, 28, 185, 255)
+        rgba[20:80, 80:145] = (205, 34, 12, 255)
+        rgba[20:80, 19] = (75, 28, 185, 9)
+        rgba[18:20, 22:65] = (75, 28, 185, 112)
+        rgba[50, 66:80] = (241, 12, 70, 1)
+        rgba[4, 20:42] = (255, 255, 255, 8)
+        rgba[88:94, 38:47] = (244, 159, 71, 255)
+        before = rgba.copy()
+        self.assertGreater(remove_export_haze(rgba, 2), 0)
+        self.assertEqual(rgba[50, 71, 3], 0)
+        self.assertFalse(rgba[4].any())
+        np.testing.assert_array_equal(rgba[20:80, 19], before[20:80, 19])
+        np.testing.assert_array_equal(rgba[18:20], before[18:20])
+        np.testing.assert_array_equal(rgba[88:94], before[88:94])
+
+    def test_dark_backing_is_restored_from_the_opaque_source(self):
+        rgb = np.full((102, 245, 3), (244, 240, 222), dtype=np.uint8)
+        foreground = np.zeros(rgb.shape[:2], dtype=bool)
+        foreground[12:90, 15:100] = True
+        foreground[12:90, 110:220] = True
+        rgb[foreground] = (12, 17, 22)
+        rgb[27:63, 24:83] = (240, 223, 188)
+        rgb[16:86, 114:215] = (34, 111, 174)
+        owners = np.zeros_like(foreground, dtype=np.int32)
+        owners[27:63, 24:83] = 1
+        owners[12:90, 110:220] = 2
+        fixed, restored = preserve_opaque_split_artwork(rgb, foreground, owners)
+        self.assertEqual(restored, np.count_nonzero(foreground & (owners == 0)))
+        np.testing.assert_array_equal(fixed > 0, foreground)
+        self.assertTrue((fixed[12:90, 15:100] == 1).all())
+
+    def test_light_matte_recovers_independent_dark_and_colored_silhouettes(self):
+        rgba = np.full((120, 230, 4), (253, 252, 252, 255), dtype=np.uint8)
+        rgba[25:95, 20:105] = (18, 19, 21, 255)
+        rgba[25:95, 111:210] = (221, 67, 128, 255)
+        rgba[42:82, 39:87] = (248, 236, 214, 255)
+        reference = np.zeros(rgba.shape[:2], dtype=bool)
+        reference[25:95, 20:210] = True
+        candidate, count, loss = separate_light_matte(rgba, reference, expected=2)
+        self.assertEqual((count, loss), (2, 0))
+        self.assertTrue(candidate[42:82, 39:87].all())
+        self.assertFalse(candidate[:, 106:110].any())
+
+    def test_layout_nudges_multiple_independent_joins(self):
+        tile = np.full((30, 28, 4), 255, dtype=np.uint8)
+        items = [{'tile': tile} for _ in range(4)]
+        positions = [(14, 14), (43, 14), (14, 70), (43, 70)]
+        adjusted = nudge_touching_sticker(items, positions, 120, 120, 5, 8)
+        self.assertIsNotNone(adjusted)
+        self.assertEqual(sum(before != after for before, after in zip(positions, adjusted)), 2)
+        labels = np.zeros((120, 120), dtype=np.int32)
+        for number, (x, y) in enumerate(adjusted, 1):
+            labels[y:y + 30, x:x + 28] = number
+        self.assertEqual(ndi.label(labels > 0, np.ones((3, 3)))[1], 4)
+
+    def test_artwork_checks_distinguish_modified_ink_and_exterior_pixels(self):
+        artwork = np.zeros((95, 150, 4), dtype=np.uint8)
+        artwork[20:73, 20:123] = (13, 21, 23, 255)
+        owners = ArtworkMasks.from_alpha(artwork)
+        result = artwork.copy()
+        result[22, 23] = (255, 255, 255, 255)
+        result[5, 13] = (255, 255, 255, 1)
+        details = owners.inspect_rims(artwork, result, 5, gap=3)
+        self.assertEqual(details['changed_artwork_pixels'], 1)
+        self.assertEqual(details['unowned_exterior_pixels'], 1)
+
+    def test_debug_checkpoints_resume_from_completed_artwork_without_restripping(self):
+        original = self.root / 'resume.png'
+        self.draw_sheet(original)
+        source = Image.open(original).convert('RGBA')
+        directory = self.root / 'checkpoints'
+        calls = []
+
+        def interrupt(image, step, *args, **kwargs):
+            if step == 'layout':
+                raise ValueError('test interruption during layout')
+            return run_stage(image, step, *args, **kwargs)
+
+        with patch('sheet_cleanup.run_stage', side_effect=interrupt):
+            with self.assertRaisesRegex(ValueError, 'test interruption'):
+                execute_pipeline(source, ['all'], 4, 3, 24, None, lambda _: None,
+                                 expects=3, checkpoint_dir=directory)
+
+        def track(image, step, *args, **kwargs):
+            calls.append(step)
+            return run_stage(image, step, *args, **kwargs)
+
+        with patch('sheet_cleanup.run_stage', side_effect=track):
+            resumed, report = execute_pipeline(source, ['all'], 4, 3, 24, None, lambda _: None,
+                                               expects=3, checkpoint_dir=directory)
+        expected, _ = execute_pipeline(source, ['all'], 4, 3, 24, None, lambda _: None, expects=3)
+        self.assertEqual(calls, ['layout', 'add-rims'])
+        np.testing.assert_array_equal(resumed, expected)
+        folder = Path(report['checkpoint_directory'])
+        self.assertTrue((folder / '02-strip-rims-owners.npy').is_file())
+        self.assertTrue((folder / '04-add-rims-changes.png').is_file())
+        self.assertFalse((folder / 'last-failure.json').exists())
+        final = report['stages'][-1]['details']
+        self.assertEqual(final['changed_artwork_pixels'], 0)
+        self.assertEqual(final['unowned_exterior_pixels'], 0)
 
     def test_checkerboard_sizes_and_ivory(self):
         for pitch in (1, 3, 17, 57, 117):
