@@ -47,8 +47,9 @@ For a step-by-step rebuild, identify the sticker shapes first and do layout afte
 | Preview the cut mask | `--cut-mask` | Saves a same-size `-cut-mask.png` with removed pixels in white. Previews `--strip-rims` by default and accepts `--cut` for a fixed-width cut. |
 | Lay out the bare artwork | `--layout` | Fits the existing arrangement onto a 7:4 canvas. Keeps positions where possible and opens space for the new rims as needed. |
 | Add finished white rims | `--add-rims` | Builds and smooths white rims from the artwork edges in place. Use the same border width and gap as `--layout`. |
-| Add a rim to one sticker | `--add-rims --sticker N` | Adds a white rim in place to that sticker. Use `--plan` to see the sticker numbers. |
-| Add a gray printed keyline | `--keyline PIXELS` | Recolors the outer edge of an existing white rim. Accepts any positive width, warns above 5 px, and reports the applied width if the rim is narrower. Add `--sticker N` for a single sticker. |
+| Rim selected stickers | `--add-rims --sticker N` or `--border PIXELS --sticker N` | Adds white rims in place to the selected stickers. `--add-rims` also smooths the rim. Use `--plan` to see the sticker numbers. |
+| Work on selected stickers | `--strip-rims --sticker N`, `--cleanup --sticker N`, or `--polish --sticker N` | Applies the stage to the selected stickers in place. |
+| Add a gray printed keyline | `--keyline PIXELS` | Recolors the outer edge of an existing white rim. Accepts any positive width, warns above 5 px, and reports the applied width if the rim is narrower. Add `--sticker N` to select stickers. |
 | Lay out the artwork and add rims in one run | `--layout --add-rims` | Runs layout first and saves the rimmed result. |
 | Make a fixed cut on a selected sticker | `--sticker N --cut PIXELS` | Cuts the outer edge by an exact amount, including any artwork in that band. Leaves unlisted stickers and interior holes alone. |
 | Make the same fixed cut on every sticker | `--cut PIXELS` | Applies the given width to every sticker on the sheet. |
@@ -71,9 +72,12 @@ Use `--border-strategy` with `--border` or `--add-rims` to select a strategy.
 - **Trace the rim swatch.** Follow a distinguishable rim color within the measured width.
 - **Follow an opacity change.** Find a consistent change in opacity between the print and a translucent rim.
 - **Follow a printed keyline.** Use a closed line already printed around the artwork as evidence for the inside edge of a separate pale rim.
+- **Select stickers.** Use `--sticker 2,4,5` for a list, `--sticker 2-5` for an inclusive range, or `--sticker 2,4-6` to mix both. Use `--plan` to see the numbering. For different cut widths, give each group its own pair, such as `--sticker 2-4 --cut 3 --sticker 6 --cut 5`.
 - **Cut a fixed width.** Use `--sticker N --cut PIXELS` for one sticker or `--cut PIXELS` for all of them. The cut removes every pixel in the selected band, including artwork.
 
-The staged rebuild checks each result before advancing. Background removal must leave visible artwork on transparency. Rim stripping checks the number of separated stickers when you provide `--expects` or `--grid`. Layout verifies the requested clearance. Rim rendering preserves the artwork and saves with a warning if rims touch, overlap, or leave a smaller gap. If another check fails, processing stops before saving that result. For an uncertain split, use `--plan` to inspect the proposed numbering. A grid supplies the intended row counts, and full cleanup also accepts one `--anchors` center per sticker for a difficult join.
+The default cleanup runs `--make-transparent`, `--strip-rims`, `--layout`, and `--add-rims` in that order. The rim strip checks the artwork shapes separately from detached rim fragments. When you provide `--expects` or `--grid`, that count applies to the artwork. Unclassified fragments are reported separately if they prevent a clean split. The default splits a verified white-rim join between two sticker outlines and reports the cut.
+
+Background removal must leave visible artwork on transparency. Layout verifies the requested clearance. Full cleanup retries layout if the new rims leave too little clearance, and stops before saving if verification still fails. Standalone rim rendering can save with a warning if rims touch, overlap, or leave a smaller gap. Use `--plan` to inspect the proposed numbering, or provide one `--anchors` center per sticker during full cleanup for a difficult join.
 
 The default run handles the full workflow. The older individual passes are also available.
 
@@ -81,7 +85,7 @@ The default run handles the full workflow. The older individual passes are also 
 | --- | --- | --- |
 | Prepare a sheet for cutting | Default or `--step all` | Runs background removal, border cleanup, separation, and layout verification. |
 | Smooth an existing white rim | `--polish` or `--step polish` | Smooths rough white rims in place on a transparent PNG, trimming ridges and filling small defects. Rims that need more work are reported. |
-| Remove leftover edge residue | `--cleanup` or `--step cleanup` | Clears pale fringe, detached outlines, and specks from an already-transparent PNG. |
+| Remove leftover edge residue | `--cleanup` or `--step cleanup` | Clears edge fringe and detached specks from a transparent PNG. Removes faint export links when stronger pixels confirm separate sticker bodies. |
 | Remove the background | `--strip-background` or `--step background` | Makes the detected background transparent while keeping the existing rims and layout. Touching rims can trap opaque background in the gaps between stickers. |
 | Remove the background and old rims | `--strip` or `--step strip` | Runs `--strip-background` followed by `--strip-rims` on the current canvas. |
 | Add white die-cut borders | `--border` or `--step border` | Rebuilds white outlines from the artwork edge in place. Use `--step border --border N` for a custom width. |
@@ -95,6 +99,8 @@ The default run handles the full workflow. The older individual passes are also 
 .venv/bin/python sheet_cleanup.py --add-rims --border 5 --gap 5 "my stickers-clean.png"
 .venv/bin/python sheet_cleanup.py --sticker 2 --cut 5 --sticker 7 --cut 3 --grid 3.3.2 --plan "my stickers-clean.png"
 ```
+
+Use `--split --plan` to inspect the detected layout of a transparent sheet. Use `--split --copy` to apply the cut and write a `-clean.png` copy. For a regular sheet, `--split --grid 2x4 --expects 8 --gap 5 --copy` guides the cuts using two rows of four and checks the final sticker count. Pass `--between 2,6` with `--grid` to cut only between those two cells. The split stops before crossing printed artwork unless you pass `--force`. The older `--allow-artwork-cut` spelling also works. Without `--between`, that permission applies across the sheet. Use `--cut-mask` to save a preview of the pixels that would be removed.
 
 Sticker numbers run left to right, then top to bottom. For a manual cut, use a transparent sheet with separate stickers. Supply `--grid` if the rows are uneven. `--plan` draws an ASCII layout and shows the selected cut widths without writing files. Drop `--plan` to apply the cuts.
 

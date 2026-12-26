@@ -6,6 +6,8 @@ from scipy import ndimage as ndi
 from skimage.morphology import convex_hull_image, skeletonize
 from skimage.segmentation import watershed
 
+from sticker_numbering import numbered_seam_groups, sticker_subject
+
 EIGHT = np.ones((3, 3), dtype=bool)
 
 
@@ -515,6 +517,89 @@ def remove_edge_residue(rgba, width=24, *, require_print=False):
     return int(residue.sum()), int(ghosts.sum())
 
 
+def pale_tabs_between_straight_edges(part, pale, print_edge, edge, width):
+    """Find a pale extension along a short panel in a longer straight side."""
+    valid = (print_edge >= 0) & (edge - print_edge <= width)
+    ends = np.flatnonzero(np.diff(np.r_[False, valid, False]))
+    cut = np.zeros_like(part)
+    columns = np.arange(part.shape[1])
+    for first, last in ends.reshape(-1, 2):
+        if last - first < 48 or first < 16 or last + 16 > len(edge):
+            continue
+        baseline = round(np.median(print_edge[first:last]))
+        before, after = edge[first - 16:first], edge[last:last + 16]
+        if (np.mean(abs(print_edge[first:last] - baseline) <= 1) < .96
+                or min(np.mean(abs(before - baseline) <= 1),
+                       np.mean(abs(after - baseline) <= 1)) < .80):
+            continue
+        tab = part[first:last] & (columns > baseline) & (columns <= baseline + width)
+        if tab.sum() >= last - first and pale[first:last][tab].all():
+            cut[first:last] |= tab
+    return cut
+
+
+def trim_pale_overhangs_at_straight_print(rgba, width, *, local_only=False):
+    """Clear pale tabs beyond a straight printed side exposed by matte removal."""
+    alpha = rgba[..., 3]
+    owners, _ = ndi.label(alpha > 0, EIGHT)
+    removed = {}
+    round_y, round_x = np.ogrid[-5:6, -5:6]
+    disk = round_x ** 2 + round_y ** 2 <= 25
+    for index, box in enumerate(ndi.find_objects(owners), 1):
+        member = owners[box] == index
+        tile = rgba[box]
+        rgb = tile[..., :3]
+        chroma = np.ptp(rgb, axis=2)
+        pale = (rgb.min(axis=2) >= 162) & (chroma <= 45)
+        ink = member & (tile[..., 3] >= 192) & (chroma >= 60)
+        cut = np.zeros_like(member)
+        opened = ndi.binary_opening(np.pad(member, 5), disk)[5:-5, 5:-5]
+        fragments, count = ndi.label(member & ~opened, EIGHT)
+        sizes = np.bincount(fragments.ravel())
+        light = np.bincount(fragments[pale], minlength=count + 1)
+        caps = (sizes >= 6) & (sizes <= 155) & (light == sizes)
+        caps[0] = False
+        small_caps = caps[fragments]
+        for side in range(4):
+            part = np.rot90(member, side)
+            x = np.arange(part.shape[1])
+            rows = np.arange(part.shape[0])
+            print_edge = np.max(np.where(np.rot90(ink, side), x, -1), axis=1)
+            edge = np.max(np.where(part, x, -1), axis=1)
+            light = np.rot90(pale, side)
+            short_tabs = pale_tabs_between_straight_edges(part, light, print_edge, edge, width)
+            cut |= np.rot90(short_tabs, -side)
+            if local_only:
+                continue
+            support = (print_edge >= 0) & (edge - print_edge <= width)
+            r, v = rows[support], print_edge[support]
+            if len(r) < max(60, .55 * len(rows)):
+                continue
+            sample = len(r) // 8
+            tilt = (np.median(v[-sample:]) - np.median(v[:sample])) / (np.median(r[-sample:]) - np.median(r[:sample]))
+            if abs(tilt) > .12:
+                continue
+            offsets = v - tilt * r
+            baseline = np.median(offsets)
+            if np.count_nonzero(abs(offsets - baseline) <= 1.5) < .55 * len(rows):
+                continue
+            reach = x - (baseline + tilt * rows)[:, None]
+            overhang = part & (reach > .6) & (reach <= width)
+            if overhang.any() and light[overhang].mean() >= .85:
+                cut |= np.rot90(overhang & light, -side)
+                near_line = np.rot90((reach >= -10) & (reach <= width), -side)
+                tails = np.unique(fragments[small_caps & near_line])
+                for tail in tails:
+                    cap = fragments == tail
+                    if near_line[cap].all():
+                        cut |= cap
+        cut = keep_print_connected(member, cut, pale)
+        if cut.any():
+            tile[cut] = 0
+            removed[index] = int(cut.sum())
+    return removed
+
+
 def keep_print_connected(member, cut, pale=None):
     """Restore local connectors when peeling pale pixels would split print."""
     remaining = member & ~cut
@@ -550,10 +635,11 @@ def regularize_rim_cut(field, level, allowed):
     return np.where(allowed & near_cut & rough, fitted, raw)
 
 
-def extrapolate_rim_over_white(rgb, member, width):
+def extrapolate_rim_over_white(rgba, member, width):
     """Measure a rim against contrasting print and carry its width over white print."""
     if width < 3:
         return None
+    rgb, alpha = rgba[..., :3], rgba[..., 3]
     low, high = rgb.min(axis=2), rgb.max(axis=2)
     chroma = high - low
     white = (low >= 245) & (chroma <= 14)
@@ -563,14 +649,21 @@ def extrapolate_rim_over_white(rgb, member, width):
     envelope = ndi.binary_fill_holes(member, EIGHT)
     depth = ndi.distance_transform_edt(np.pad(envelope, 1))[1:-1, 1:-1]
     edge = member & ~ndi.binary_erosion(np.pad(envelope, 1), EIGHT)[1:-1, 1:-1]
-    if white[edge].mean() < .90 or ink[edge].any():
-        return None
+    pale = (low >= 215) & (chroma <= 24)
+    matted_edge = white[edge].mean() < .90 or ink[edge].any()
+    if matted_edge:
+        # Joins and old matte can spoil the outermost row. Look just inside
+        # it for two continuous white layers and reject exposed runs of ink.
+        inner_collar = member & (depth >= 2) & (depth < 4)
+        if (not inner_collar.any() or white[inner_collar].mean() < .96
+                or pale[edge].mean() < .90 or ink[edge].mean() > .01):
+            return None
 
     ink_distance, nearest_ink = ndi.distance_transform_edt(~ink, return_indices=True)
     # Diagonal boundary pixels can already be a fraction of a pixel inside
     # the exterior. Account for that when sampling the width along curves.
     samples = ink_distance + depth - 1
-    eligible = edge & white & (samples >= 3) & (samples <= width + 1)
+    eligible = edge & (pale if matted_edge else white) & (samples >= 3) & (samples <= width + 1)
     if not eligible.any():
         return None
     histogram = np.bincount(np.rint(samples[eligible]).astype(int), minlength=width + 2)
@@ -588,7 +681,6 @@ def extrapolate_rim_over_white(rgb, member, width):
     if (np.count_nonzero(paper & (depth <= typical + 5)) < max(30, .10 * edge.sum())
             or np.count_nonzero(paper & (depth > typical + 5)) < .02 * member.sum()):
         return None
-    pale = (low >= 215) & (chroma <= 24)
     collar = member & (depth <= typical)
     if pale[collar].mean() < .90:
         return None
@@ -600,7 +692,9 @@ def extrapolate_rim_over_white(rgb, member, width):
     field = -signed_edge_distance(envelope, pad)
     allowed = np.pad((ink_distance > 3) & (depth <= width), pad)
     fitted = regularize_rim_cut(field, typical - .5, allowed)[pad:-pad, pad:-pad]
-    cut = member & pale & fitted
+    matte = (depth <= 2.5) & (alpha < 192) & (low >= 185) & (chroma <= 45)
+    cuttable = pale | (matted_edge & matte)
+    cut = member & cuttable & fitted
     # Where the color transition is visible, clear the small variation at
     # the inside edge without extending the cut farther into the white panel.
     inward_ink = depth[tuple(nearest_ink)] > depth
@@ -609,7 +703,7 @@ def extrapolate_rim_over_white(rgb, member, width):
     if count > 1:
         largest = np.bincount(remaining.ravel())[1:].argmax() + 1
         fragments = (remaining > 0) & (remaining != largest)
-        if fragments.sum() > 36 or not pale[fragments].all():
+        if fragments.sum() > 36 or not cuttable[fragments].all():
             return None
         cut |= fragments
     if not cut.any() or exterior_rim_only(member, member & ~cut, width) is member:
@@ -663,7 +757,16 @@ def trace_rim_swatch(rgba, member, width):
     pad = 20
     field = -signed_edge_distance(member & ~cut, pad)
     cut = member & regularize_rim_cut(field, 0, np.pad(allowed, pad))[pad:-pad, pad:-pad]
-    cut = keep_print_connected(member, cut)
+    remaining, count = ndi.label(member & ~cut, EIGHT)
+    if count != 2:
+        cut = keep_print_connected(member, cut)
+    else:
+        areas = np.bincount(remaining.ravel())[1:]
+        accent = remaining == areas.argmin() + 1
+        # Two printed pieces can share a collar. Keep small, contrasting
+        # accents as artwork and let sticker ownership bridge them later.
+        if not (36 <= accent.sum() <= .03 * member.sum() and ink[accent].mean() >= .90):
+            cut = keep_print_connected(member, cut)
     if not cut.any():
         return None
     return cut, round(typical)
@@ -680,8 +783,31 @@ def trim_sampled_paper_rims(rgba, width):
         box = boxes[index - 1]
         member = owners[box] == index
         tile = rgba[box]
+        if strip_to_printed_keyline(tile[..., :3], member, width, require_dark=True) is not member:
+            continue
+        # A pure white collar with near-uniform width can be removed
+        # without treating the adjacent near-white paper as the same swatch.
+        solid = tile[..., 3] >= 128
+        opaque_edge = solid & ~ndi.binary_erosion(solid, EIGHT)
+        exact_white = np.all(tile[..., :3] == 255, axis=2)
+        print_mask = solid & ~exact_white
+        if print_mask.any():
+            depths = ndi.distance_transform_cdt(~print_mask, metric='chessboard')[opaque_edge]
+            narrow, typical, broad = np.percentile(depths, (5, 50, 95))
+        else:
+            narrow = typical = broad = 0
+        measured = round(typical)
+        if 3 <= measured <= width and broad - narrow <= 1 and exact_white[opaque_edge].all():
+            cuttable = member & exact_white
+            outside = cuttable & ~ndi.binary_erosion(np.pad(member, 1), EIGHT)[1:-1, 1:-1]
+            cut = ndi.binary_propagation(outside, EIGHT, mask=cuttable)
+            if exterior_rim_only(member, member & ~cut, width) is not member:
+                tile[cut] = 0
+                trims.append({'source_label': int(index), 'method': 'trace exact white rim',
+                              'sampled_width_px': measured, 'removed_pixels': int(cut.sum())})
+                continue
         method = 'extrapolate over white'
-        rim = extrapolate_rim_over_white(tile[..., :3], member, width)
+        rim = extrapolate_rim_over_white(tile, member, width)
         if rim is None:
             method = 'trace rim swatch'
             rim = trace_rim_swatch(tile, member, width)
@@ -851,6 +977,56 @@ def perimeter_artwork(rgba, member, width, tolerance=2):
     return exterior_rim_only(member, core, width)
 
 
+def restore_paper_under_edge_print(rgba, original):
+    """Keep the original paper margin behind a repeated row of edge marks."""
+    labels, ids = components(rgba[..., 3] >= 96, 36)
+    boxes = ndi.find_objects(labels)
+    restored = 0
+    for index in ids:
+        box = tuple(slice(max(0, axis.start - 2), min(size, axis.stop + 2))
+                    for axis, size in zip(boxes[index - 1], labels.shape))
+        tile, source = rgba[box], original[box]
+        rgb = source[..., :3]
+        paper = (source[..., 3] >= 192) & (rgb.min(axis=2) >= 230) & (np.ptp(rgb, axis=2) <= 16)
+        member = labels[box] == index
+        near_neighbor = ndi.binary_dilation((labels[box] > 0) & ~member, EIGHT)
+        ink = member & (tile[..., 3] >= 245) & (tile[..., :3].max(axis=2) <= 155)
+        for turn in range(4):
+            view = np.rot90(tile, turn)
+            keep = np.rot90(member, turn)
+            white = np.rot90(paper, turn)
+            removed = white & (view[..., 3] == 0) & ~np.rot90(near_neighbor, turn)
+            marks, _ = ndi.label(np.rot90(ink, turn), EIGHT)
+            exposed = []
+            for y, x in ndi.find_objects(marks):
+                if (3 <= y.stop - y.start <= 20 and 3 <= x.stop - x.start <= 20
+                        and removed[y.stop:y.stop + 2, x].sum() >= x.stop - x.start):
+                    exposed.append((y, x))
+            if len(exposed) < 4:
+                continue
+            ends = np.bincount([y.stop for y, _ in exposed], minlength=view.shape[0] + 1)
+            row = np.argmax(np.convolve(ends, np.ones(5), mode='same'))
+            aligned = sorted(((y, x) for y, x in exposed if abs(y.stop - row) <= 2),
+                             key=lambda mark: mark[1].start)
+            if len(aligned) < 4:
+                continue
+            centers = np.array([(x.start + x.stop) // 2 for _, x in aligned])
+            gaps = np.diff(centers)
+            pitch = np.median(gaps)
+            if pitch < 4 or np.any(abs(gaps - pitch) > .25 * pitch):
+                continue
+            top = min(y.start for y, _ in aligned)
+            anchor = (white & keep)[max(0, top - 4):top].any(axis=0)
+            strips, _ = ndi.label(anchor)
+            if not strips[centers[0]] or np.any(strips[centers] != strips[centers[0]]):
+                continue
+            bottom = max(y.stop for y, _ in aligned) + 2
+            fill = removed[top:bottom] & (strips == strips[centers[0]])
+            view[top:bottom][fill] = np.rot90(source, turn)[top:bottom][fill]
+            restored += int(fill.sum())
+    return restored
+
+
 def coated_source_artwork(rgba, width, grid=None):
     """Recover a flat-opacity print from a distinctly different pale fringe."""
     if width < 4:
@@ -931,6 +1107,119 @@ def coated_source_artwork(rgba, width, grid=None):
     artwork |= restored
     return artwork, {'source_opacity_fringe_pixels': int((removed & ~restored).sum()), 'traced_white_rim_pixels': collar_pixels,
                      'background': 'source_alpha', 'separation_artwork_pixels': 0}
+
+
+def trim_coated_firm_rims(rgba, original, width, grid=None):
+    """Measure intact source collars after resolving the coated artwork."""
+    try:
+        shapes, _, _ = find_silhouettes(original, grid)
+    except ValueError:
+        return 0
+    labels, _ = ndi.label(shapes, EIGHT)
+    removed = 0
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        source = original[box]
+        tile = rgba[box]
+        silhouette = labels[box] == index
+        member = silhouette & (tile[..., 3] > 0)
+        firm = silhouette & (source[..., 3] >= 246)
+        firm_labels, count = ndi.label(firm, EIGHT)
+        if not count or not member.any():
+            continue
+        areas = np.bincount(firm_labels.ravel())
+        primary = firm_labels == areas[1:].argmax() + 1
+        stray = firm & ~primary
+        rgb = source[..., :3]
+        pale_chips = (rgb.min(axis=2) >= 235) & (np.ptp(rgb, axis=2) <= 16)
+        if primary.sum() < .97 * member.sum() or stray.sum() > 24 or not pale_chips[stray].all():
+            continue
+        if strip_to_printed_keyline(rgb, primary, width, require_dark=True) is not primary:
+            continue
+        traced = strip_uniform_alpha_rim(source, primary, width)
+        if traced is primary:
+            continue
+        core = member & traced
+        if core.sum() >= .80 * member.sum() and ndi.label(core, EIGHT)[1] == 1:
+            rim = member & ~core
+            tile[rim] = 0
+            removed += int(rim.sum())
+    return removed
+
+
+def attached_rim_traces(rgba, width):
+    """Find thin old rim traces that still touch a sticker through small bridges."""
+    visible = rgba[..., 3] > 0
+    removed = np.zeros_like(visible)
+    if width < 5:
+        return removed
+
+    labels, _ = ndi.label(visible, EIGHT)
+    y, x = np.ogrid[-4:5, -4:5]
+    disk = x * x + y * y <= 16
+    for label, box in enumerate(ndi.find_objects(labels), 1):
+        member = labels[box] == label
+        if min(member.shape) < 55:
+            continue
+        tile = rgba[box]
+        rgb, alpha = tile[..., :3], tile[..., 3]
+        chroma = np.ptp(rgb, axis=2)
+        weak = alpha < 192
+        pale = (rgb.min(axis=2) >= 175) & (chroma <= 55)
+        rim_material = pale | weak
+        # The opening supplies a body reference. Only exterior branches
+        # with a mix of pale rim and weak matte are candidates for trimming.
+        opened = ndi.binary_opening(np.pad(member, 4), disk)[4:-4, 4:-4]
+        depth = ndi.distance_transform_edt(~opened)
+        branches, _ = ndi.label(member & ~opened, EIGHT)
+        # A broad swatch of saturated print supports the edge beneath a
+        # ghost line without treating dark or muted rim pixels as ink.
+        color = ndi.binary_opening(member & (alpha >= 192) & (chroma >= 60), EIGHT, iterations=2)
+        color_distance = None
+        cut = np.zeros_like(member)
+        for index, region in enumerate(ndi.find_objects(branches), 1):
+            branch = branches[region] == index
+            distances = depth[region]
+            reach = distances[branch].max()
+            if not (branch.sum() >= 12 and 5 <= reach <= width):
+                continue
+            weak_share = weak[region][branch].mean()
+            if weak_share < .20:
+                continue
+            material = rim_material[region]
+            # A fragment can include dark or tinted pixels beyond a thin,
+            # pale stem. Check the stem separately from the attached scrap.
+            stem = branch & (distances >= 3) & (distances <= reach * .5)
+            narrow_stem = (reach >= 10 and stem.any() and material[stem].all()
+                           and stem.sum() <= 3.5 * (reach * .5 - 2)
+                           and material[branch].mean() >= .80
+                           and weak_share >= .40)
+            if narrow_stem:
+                # The opening can leave a one-pixel base against the edge.
+                stem_and_scrap = branches == index
+                cut |= stem_and_scrap | (member & pale & ndi.binary_dilation(stem_and_scrap, EIGHT))
+            elif material[branch].all():
+                cut[region] |= branch
+            elif (max(branch.shape) >= 3 * width and weak_share >= .40
+                  and (chroma[region][branch] <= 55).all() and color.any()):
+                # A shadowed spine can be darker than the rim swatch. Check
+                # that most of the thin trace runs alongside colored print.
+                if color_distance is None:
+                    color_distance = ndi.distance_transform_edt(~color)
+                if np.mean(color_distance[region][branch] <= width) >= .80:
+                    cut[region] |= branch
+        if not cut.any():
+            continue
+        # Follow the supported edge through nearby opaque rim stubs.
+        if color.any():
+            distance = ndi.distance_transform_edt(~color) if color_distance is None else color_distance
+            outside = (distance > 1.5) & (distance <= min(width, 10))
+            edge = ndi.distance_transform_edt(np.pad(member, 1))[1:-1, 1:-1] <= 8
+            near = ndi.distance_transform_edt(~cut) <= min(width, 20)
+            cut |= member & rim_material & near & outside & edge
+        # Exterior cleanup must leave the enclosed artwork pixels intact.
+        cut &= ~ndi.binary_fill_holes(member & ~cut, EIGHT)
+        removed[box] |= keep_print_connected(member, cut, pale)
+    return removed
 
 
 def detached_contour_fringe(rgba, width=24, *, after_shared_rim=False, shared_rims=None):
@@ -1138,6 +1427,21 @@ def recover_checkerboard_artwork(rgb, mask):
     edge = np.r_[gray[0], gray[-1], gray[:, 0], gray[:, -1]]
     low, high = np.percentile(edge, (8, 92))
     grid = checker_axis((gray[:, 0], gray[:, -1], gray[:, 2], gray[:, -3]), (low + high) / 2)
+    # Neutral artwork can land between the two checker swatches. A solid
+    # patch of that shade is useful evidence even when one axis wanders.
+    horizontal = checker_axis((gray[0], gray[-1], gray[2], gray[-3]), (low + high) / 2)
+    axes = [axis for axis in (grid, horizontal) if axis is not None]
+    if 8 <= high - low <= 22 and any(score >= .90 and pitch >= 10 for score, pitch, _ in axes):
+        margin = (high - low) * .28
+        midtone = (gray >= low + margin) & (gray <= high - margin) & (np.ptp(rgb, axis=2) <= 8)
+        substantial = ndi.binary_opening(midtone, EIGHT, iterations=2)
+        near = ndi.binary_dilation(mask & substantial, EIGHT, iterations=12)
+        # The opening rejects thin gray transitions between checker squares.
+        # Grow back the transition on the paper side without following grid lines.
+        backed = ndi.binary_dilation(substantial, EIGHT)
+        neighbors = ndi.convolve(midtone.astype(np.uint8), EIGHT.astype(np.uint8))
+        restored = near & (substantial | (backed & midtone & (neighbors >= 5)))
+        mask = ndi.binary_propagation(mask, EIGHT, mask=mask | restored)
     if grid is None or grid[1] < 12 or high - low < 6:
         return mask
 
@@ -1462,7 +1766,34 @@ def split_grid_rims(rgba, primary, distance, grid):
     return pieces, seam
 
 
-def separation_details(rgba, seam, distance):
+def fringe_across_verified_seam(rgba, silhouettes, seam):
+    """Remove faint contact pixels that reconnect a verified rim split."""
+    alpha = rgba[..., 3]
+    pieces, _ = ndi.label(silhouettes, EIGHT)
+    visible, _ = ndi.label(alpha > 0, EIGHT)
+    nearby = np.unique(visible[ndi.binary_dilation(seam, EIGHT)])
+    boxes = ndi.find_objects(visible)
+    fringe = np.zeros(alpha.shape, dtype=bool)
+    for index in nearby[nearby > 0]:
+        box = boxes[index - 1]
+        member = visible[box] == index
+        owners = np.where(member, pieces[box], 0)
+        owner_ids = np.unique(owners)
+        if np.count_nonzero(owner_ids) < 2:
+            continue
+        _, nearest = ndi.distance_transform_edt(owners == 0, return_indices=True)
+        closest = owners[tuple(nearest)]
+        low_owner = ndi.minimum_filter(np.where(member, closest, owner_ids[-1] + 1), footprint=EIGHT)
+        high_owner = ndi.maximum_filter(np.where(member, closest, 0), footprint=EIGHT)
+        tile = rgba[box]
+        rgb = tile[..., :3]
+        pale = (rgb.min(axis=2) >= 180) & (np.ptp(rgb, axis=2) <= 45)
+        weak = (tile[..., 3] <= 12) | ((tile[..., 3] < 96) & pale)
+        fringe[box] |= member & weak & (low_owner != high_owner)
+    return fringe
+
+
+def separation_details(rgba, seam, distance, *, pale_join=False):
     remaining = seam.copy()
     seams, _ = ndi.label(seam, EIGHT)
     for index, (y, x) in enumerate(ndi.find_objects(seams), 1):
@@ -1473,11 +1804,17 @@ def separation_details(rgba, seam, distance):
         rgb = rgba[box][..., :3]
         opaque = rgba[box][..., 3] >= 192
         pale = (rgb.min(axis=2) >= 191) & (np.ptp(rgb, axis=2) <= 64)
+        colors = rgb[local]
+        # Separate printed contours already establish that this bright strip
+        # belongs to the rim, even when an illustration meets it.
+        if (pale_join and (colors.min(axis=1) >= 195).all()
+                and np.median(colors.min(axis=1)) >= 248 and (np.ptp(colors, axis=1) <= 8).all()):
+            remaining[box][local] = False
+            continue
         ink = ndi.binary_opening(opaque & ~pale, EIGHT)
         if not ink.any() or pale[local].mean() < .6:
             continue
         clearance = ndi.distance_transform_edt(~ink)[local]
-        colors = rgb[local]
         white = np.all((colors.min(axis=1) >= 235) & (np.ptp(colors, axis=1) <= 14))
         solid_seam = local & opaque
         pale_interior = solid_seam.any() and pale[solid_seam].all()
@@ -1565,8 +1902,11 @@ def split_pale_joins(rgba, primary, original, distance, count):
     apparent_count = count
     best = None
     shaded_rim = None
-    for shade, closing in ((247, 0), (245, 2), (243, 2)):
+    for shade, closing in ((247, 0), (245, 2), (243, 2), (251, 0), (252, 0)):
         if shade == 243 and best is None:
+            continue
+        bright_rim = shade >= 251
+        if bright_rim and best is not None:
             break
         candidate = primary & ~((low >= shade) & (chroma <= 12))
         if closing:
@@ -1589,10 +1929,11 @@ def split_pale_joins(rgba, primary, original, distance, count):
         opacity = alpha.astype(np.float32)
         # Prefer low alpha. Where the alpha saddle touches a print edge,
         # try routing the seam through the brighter material alongside it.
-        surfaces = (opacity, opacity + 3 * np.maximum(245 - low.astype(np.float32), 0),
+        rim_floor = shade if bright_rim else 245
+        surfaces = (opacity, opacity + 3 * np.maximum(rim_floor - low.astype(np.float32), 0),
                     distance + 64 * ~edge_paint)
         for index, surface in enumerate(surfaces):
-            if index == 2 and best is None and shaded_rim is None:
+            if index == 2 and best is None and shaded_rim is None and not bright_rim:
                 break
             try:
                 pieces, seam = cut_with_markers(primary, surface, seeds)
@@ -1600,11 +1941,21 @@ def split_pale_joins(rgba, primary, original, distance, count):
                 continue
             if not seam.any():
                 continue
+            if bright_rim:
+                # Near-white printed panels can disappear at the usual
+                # threshold. A brighter swatch may expose their separate
+                # silhouettes, but every resulting cut needs rim evidence.
+                evidence = separation_details(rgba, seam, distance, pale_join=True)
+                length = evidence['separation_seam_pixels']
+                if (length == evidence['separation_rim_only_pixels'] and not evidence['separation_artwork_pixels']
+                        and (shaded_rim is None or (len(ids) == shaded_rim[2] and length < shaded_rim[0]))):
+                    shaded_rim = length, (pieces, seam), len(ids)
+                continue
             outside_swatch = seam & ~edge_paint
             if outside_swatch.any():
                 if not rim_shading[outside_swatch].all():
                     continue
-                evidence = separation_details(rgba, seam, distance)
+                evidence = separation_details(rgba, seam, distance, pale_join=True)
                 length = evidence['separation_seam_pixels']
                 # A shaded antialiasing band can fall outside the sampled
                 # white. Accept it only with independent rim evidence.
@@ -1612,9 +1963,11 @@ def split_pale_joins(rgba, primary, original, distance, count):
                         and (shaded_rim is None or (len(ids) == shaded_rim[2] and length < shaded_rim[0]))):
                     shaded_rim = length, (pieces, seam), len(ids)
                 continue
-            if (len(ids) == count + 1 or np.any(seam & deep_opaque)) and unverified_deep_cut(rgba, seam, distance):
+            evidence = separation_details(rgba, seam, distance, pale_join=True)
+            if (evidence['separation_rim_only_pixels'] != evidence['separation_seam_pixels']
+                    and (len(ids) == count + 1 or np.any(seam & deep_opaque))
+                    and unverified_deep_cut(rgba, seam, distance)):
                 continue
-            evidence = separation_details(rgba, seam, distance)
             uncertain = evidence['separation_seam_pixels'] - evidence['separation_rim_only_pixels']
             # Keep the usual opacity cut when the uncertain stretch is short.
             # A long one warrants trying the narrower gap between printed edges.
@@ -1831,7 +2184,230 @@ def split_baked_dark_gutters(rgba, foreground, options, current_count):
     return None
 
 
-def find_silhouettes(rgba, grid=None, protected_artwork=None):
+def recover_bare_printed_artwork(rgba):
+    """Find bare stickers whose dark or colored print reaches the edge."""
+    alpha = rgba[..., 3]
+    if np.count_nonzero((alpha > 0) & (alpha < 32)) < .002 * alpha.size:
+        return None
+    firm = alpha >= 96
+    labels, ids = components(firm, max(36, round(alpha.size * .006)))
+    if len(ids) < 2:
+        return None
+    sizes = np.bincount(labels.ravel())
+    boxes = ndi.find_objects(labels)
+    dark_outlines = []
+    for index in ids:
+        box = boxes[index - 1]
+        member = labels[box] == index
+        rgb = rgba[box][..., :3]
+        high, low = rgb.max(axis=2), rgb.min(axis=2)
+        chroma = high - low
+        white = (low >= 238) & (chroma <= 17)
+        depth = ndi.distance_transform_edt(np.pad(member, 1))[1:-1, 1:-1]
+        bands = [member & (depth > start) & (depth <= stop)
+                 for start, stop in ((0, 1.5), (1.5, 4), (4, 7), (7, 11))]
+        if any(white[band].mean() > .15 for band in bands[:3] if band.any()):
+            return None
+        if max((high[band] <= 110).mean() for band in bands if band.any()) >= .72:
+            dark_outlines.append(index)
+            continue
+        # A one- or two-pixel export fringe can be much lighter than the
+        # print. A wider pale band would interrupt these two color samples.
+        edge = (depth > 2.5) & (depth <= 5)
+        inner = (depth > 5) & (depth <= 8)
+        if (not edge.any() or not inner.any()
+                or (chroma[edge] >= 48).mean() < .75 or (chroma[inner] >= 48).mean() < .95):
+            return None
+
+    artwork = np.isin(labels, ids)
+    extras = np.setdiff1d(np.flatnonzero(sizes[1:]) + 1, ids)
+    if len(extras):
+        distance = ndi.distance_transform_edt(~artwork)
+        for index in extras:
+            box = boxes[index - 1]
+            fragment = labels[box] == index
+            rgb = rgba[box][..., :3][fragment]
+            muted = (rgb.min(axis=1) >= 170) & (np.ptp(rgb, axis=1) <= 55)
+            # Retain ambiguous pieces for the ordinary ownership checks.
+            # A slightly larger sliver can be leftover matte at the canvas edge.
+            at_edge = any(side.start == 0 or side.stop == extent for side, extent in zip(box, alpha.shape))
+            thin_edge_sliver = at_edge and min(fragment.shape) <= 6 and sizes[index] <= 256
+            if ((sizes[index] > 24 and not thin_edge_sliver)
+                    or not muted.all() or distance[box][fragment].max() > 12):
+                return None
+
+    joins = np.zeros_like(firm)
+    typical = np.median(sizes[ids])
+    for index in dark_outlines:
+        if sizes[index] < 1.8 * typical:
+            continue
+        box = boxes[index - 1]
+        member = labels[box] == index
+        join = narrow_dark_outline_join(rgba[box][..., :3], member, typical)
+        if join is not None:
+            joins[box] |= join
+    # Keep firm artwork byte for byte. The faint exterior is export matte.
+    return artwork & ~joins, joins
+
+
+def narrow_dark_outline_join(rgb, member, typical):
+    """Separate a short contact between two substantial dark printed outlines."""
+    depth = ndi.distance_transform_edt(np.pad(member, 1))[1:-1, 1:-1]
+    for radius in range(3, 15):
+        seeds, ids = components(depth > radius, round(.5 * typical))
+        if len(ids) != 2:
+            continue
+        kept = np.isin(seeds, ids)
+        nearest = ndi.distance_transform_edt(~kept, return_distances=False, return_indices=True)
+        owners = np.where(member, seeds[tuple(nearest)], 0)
+        seam = member & (ndi.maximum_filter(owners, size=3) > owners)
+        candidates = [seam]
+        # When the inferred seam is straight, sample the adjacent rows
+        # or columns as well. Either side may have a cleaner dark band.
+        points = np.argwhere(seam)
+        for axis in (0, 1):
+            if not len(points) or np.ptp(points[:, axis]) != 0:
+                continue
+            row = int(points[0, axis])
+            line = member if axis == 0 else member.T
+            band = ndi.binary_dilation(seam, EIGHT, iterations=2)
+            band = band if axis == 0 else band.T
+            for offset in (-1, 1, -2, 2):
+                nearby = row + offset
+                if 0 <= nearby < len(line):
+                    alternate = np.zeros_like(line)
+                    alternate[nearby] = line[nearby] & band[nearby]
+                    candidates.append(alternate if axis == 0 else alternate.T)
+        for candidate in candidates:
+            colors = rgb[candidate]
+            if (0 < len(colors) <= 3 * radius and colors.max() <= 85
+                    and np.ptp(colors, axis=1).max() <= 35
+                    and np.mean(colors.max(axis=1) <= 30) >= .85
+                    and ndi.label(member & ~candidate, EIGHT)[1] == 2):
+                return candidate
+    return None
+
+
+def split_white_bridges(rgba, primary, typical):
+    """Cut a white join where two substantial outlines have distinct sides."""
+    labels, _ = ndi.label(primary, EIGHT)
+    areas = np.bincount(labels.ravel())
+    seam = np.zeros_like(primary)
+    for label, box in enumerate(ndi.find_objects(labels), 1):
+        if areas[label] < .90 * typical:
+            continue
+        member = labels[box] == label
+        tile = rgba[box]
+        rgb = tile[..., :3]
+        low, chroma = rgb.min(axis=2), np.ptp(rgb, axis=2)
+        white = ((low >= 230) & (chroma <= 20)) | (
+            (tile[..., 3] < 192) & (low >= 195) & (chroma <= 35))
+        print_pixels = (low < 155) | (chroma >= 55)
+        for mask, pale, ink, cut in ((member, white, print_pixels, seam[box]),
+                                     (member.T, white.T, print_pixels.T, seam[box].T)):
+            height = mask.shape[0]
+            widths = mask.sum(axis=1)
+            rows = np.flatnonzero((widths > 0) & ~(mask & ~pale).any(axis=1))
+            runs = np.split(rows, np.flatnonzero(np.diff(rows) != 1) + 1)
+            for run in runs:
+                if not 2 <= len(run) <= 14:
+                    continue
+                row = int(run[len(run) // 2])
+                reach = max(30, round(.11 * height))
+                if row < reach or row + reach >= height:
+                    continue
+                before = np.median(widths[row - reach:row - 16])
+                after = np.median(widths[row + 16:row + reach])
+                narrow, wide = sorted((before, after))
+                near = widths[row - 14:row - 7] if before < after else widths[row + 8:row + 15]
+                stepped = wide >= 1.25 * narrow and widths[row] >= .78 * wide and np.median(near) <= .90 * narrow
+                if not stepped:
+                    row = int(run[np.argmin(widths[run])])
+                    nearby_minimum = widths[row - 8:row + 9].min()
+                    # A tapered tip can have its last fully white row a few
+                    # pixels before the narrowest point. A sharp expansion
+                    # into the other sticker distinguishes it from a gradual
+                    # taper along a single contour.
+                    edges = widths[row - 8:row + 9]
+                    abrupt_shoulder = (nearby_minimum > 0 and widths[row] <= 1.4 * nearby_minimum
+                                       and np.abs(np.diff(edges)).max() >= narrow * .65
+                                       and wide >= 1.5 * narrow)
+                    if widths[row] > .65 * narrow or (widths[row] > nearby_minimum + 4 and not abrupt_shoulder):
+                        continue
+                if min((ink & mask)[row - reach:row].sum(),
+                       (ink & mask)[row + 1:row + reach].sum()) < .20 * narrow:
+                    continue
+                cut_rows = run if stepped else run[abs(run - row) <= 1]
+                proposed = np.zeros_like(mask)
+                proposed[cut_rows] = mask[cut_rows]
+                if stepped:
+                    # The wider rim can extend past the seam at either
+                    # shoulder. Trim that white overhang using the width
+                    # of the narrower outline immediately beyond it.
+                    direction = 1 if after < before else -1
+                    shoulder = run[-1] if direction > 0 else run[0]
+                    outer = mask[shoulder + direction * np.arange(9, 17)].any(axis=0)
+                    cols = np.flatnonzero(outer)
+                    if len(cols):
+                        outside = (np.arange(mask.shape[1]) < cols[0] - 2) | (
+                            np.arange(mask.shape[1]) > cols[-1] + 2)
+                        near = shoulder + direction * np.arange(1, 9)
+                        proposed[near] |= mask[near] & pale[near] & outside
+                pieces, count = ndi.label(mask & ~proposed, EIGHT)
+                sizes = np.bincount(pieces.ravel())
+                main = np.argsort(sizes[1:])[-2:] + 1
+                if len(main) != 2 or sizes[main].min() < .38 * typical:
+                    continue
+                chips = (pieces > 0) & ~np.isin(pieces, main)
+                if chips.any():
+                    colors = tile[...,:3] if mask is member else tile[...,:3].transpose(1, 0, 2)
+                    opacity = tile[...,3] if mask is member else tile[...,3].T
+                    gray = colors.min(axis=2)
+                    tint = np.ptp(colors, axis=2)
+                    pale_chips = ((gray >= 215) & (tint <= 22)) | ((opacity < 160) & (gray >= 180) & (tint <= 45))
+                    if not stepped or chips.sum() > 16 or sizes[pieces[chips]].max() > 2 or not pale_chips[chips].all():
+                        continue
+                cut |= proposed | chips
+                break
+            if cut.any():
+                break
+    return seam
+
+
+def separated_rim_groups(source_labels, labels, seam):
+    """Identify which separated outlines belonged to each joined source shape."""
+    groups = []
+    for index in np.unique(source_labels[seam]):
+        if index:
+            surviving = np.unique(labels[(source_labels == index) & (labels > 0)])
+            if len(surviving) > 1:
+                groups.append(surviving.tolist())
+    return groups
+
+
+def cuts_across_unbroken_banner(labels, boxes, seam):
+    """Find auto-seams inside a long panel with continuous outer edges."""
+    for label in np.unique(labels[seam]):
+        if not label:
+            continue
+        box = boxes[label - 1]
+        member = labels[box] == label
+        if member.shape[0] > member.shape[1]:
+            member = member.T
+        short, long = member.shape
+        if long < 5 * short or member.mean() < .95:
+            continue
+        # Check the rails away from the rounded ends. Touching rounded
+        # stickers typically have a notch or step along at least one rail.
+        rails = member[:, short // 4: long - short // 4]
+        if not rails.any(axis=0).all():
+            continue
+        if max(np.ptp(rails.argmax(axis=0)), np.ptp(rails[::-1].argmax(axis=0))) <= 8:
+            return True
+    return False
+
+
+def find_silhouettes(rgba, grid=None, protected_artwork=None, *, verified_seam=None, bridge_mask=None):
     mask, background = object_mask(rgba)
     recovered = 0
     if background == 'solid' and np.median(rgba[0, :, :3]) > 225:
@@ -1898,7 +2474,7 @@ def find_silhouettes(rgba, grid=None, protected_artwork=None):
             multiple_join, apparent_count = split_pale_joins(rgba, primary, split_labels, distance, split_count)
             if multiple_join is not None:
                 candidate, extra_seam = multiple_join
-                verified = separation_details(rgba, extra_seam, distance)
+                verified = separation_details(rgba, extra_seam, distance, pale_join=True)
                 if verified['separation_rim_only_pixels'] == verified['separation_seam_pixels']:
                     primary = candidate
                     seam = seam | extra_seam
@@ -1983,7 +2559,8 @@ def find_silhouettes(rgba, grid=None, protected_artwork=None):
                     candidate, candidate_seam = cut_with_markers(primary, distance, np.where(primary, seeds, 0))
                 except ValueError:
                     continue
-                if expected is None and unverified_deep_cut(rgba, candidate_seam, distance):
+                if expected is None and (unverified_deep_cut(rgba, candidate_seam, distance)
+                                         or cuts_across_unbroken_banner(labels, boxes, candidate_seam)):
                     continue
                 if not search_splits:
                     # A title plate can touch a full-size sticker while their
@@ -2037,6 +2614,18 @@ def find_silhouettes(rgba, grid=None, protected_artwork=None):
             best = cut_with_markers(primary, distance, grid_markers(distance, grid))
         if best is not None:
             primary, seam = best
+    white_bridge_splits = 0
+    if bridge_mask is not None and grid is None and background == 'source_alpha':
+        white_bridge = split_white_bridges(rgba, primary, median)
+        if protected_bodies is not None:
+            white_bridge &= ~protected_bodies
+        if white_bridge.any():
+            before = ndi.label(primary, EIGHT)[1]
+            after = ndi.label(primary & ~white_bridge, EIGHT)[1]
+            if after > before:
+                primary &= ~white_bridge
+                seam |= white_bridge
+                white_bridge_splits = after - before
     if protected_bodies is not None:
         # Removing a verified outer collar exposes a complete printed body.
         # A color or distance split cannot reinterpret the artwork inside it.
@@ -2062,7 +2651,8 @@ def find_silhouettes(rgba, grid=None, protected_artwork=None):
         core[box] |= piece & (rgba[box][..., 3] > 0)
     details = {'background': background, 'sticker_count': count,
                'segmentation': 'silhouette_components', 'separation_inferred_gap': inferred_split,
-               **separation_details(rgba, seam, distance)}
+               **separation_details(rgba, seam, distance,
+                                    pale_join=multiple_join is not None and np.array_equal(seam, multiple_join[1]))}
     if grid and background == 'source_alpha' and details['separation_artwork_pixels'] > 2:
         # Staggered stickers can extend into a second grid row. A clean
         # rim-based split is stronger evidence than that approximate grid.
@@ -2071,7 +2661,10 @@ def find_silhouettes(rgba, grid=None, protected_artwork=None):
         if (fallback_details['sticker_count'] == expected
                 and fallback_details['separation_rim_only_pixels'] == fallback_details['separation_seam_pixels']):
             return fallback
-        raise ValueError('The grid cut crosses printed artwork. Try --anchors with one center per sticker.')
+        groups = numbered_seam_groups(labels, seam, 12, grid if len(ndi.find_objects(labels)) == expected else None)
+        subject = sticker_subject(number for group in groups for number in group)
+        where = f' between {subject}' if subject else ''
+        raise ValueError(f'The grid cut{where} crosses printed artwork. Try --anchors with one center per sticker.')
     if translucent_join is not None and np.any(seam & translucent_join[1]):
         details['separation_rim_only_pixels'] = details['separation_seam_pixels']
         details['separation_artwork_pixels'] = 0
@@ -2084,6 +2677,16 @@ def find_silhouettes(rgba, grid=None, protected_artwork=None):
         apparent_count = max(apparent_count, len(firm_ids))
         if apparent_count > count:
             details['apparent_sticker_count'] = apparent_count
+    if white_bridge_splits:
+        bridge_mask[:] = white_bridge
+        prior = separation_details(rgba, seam & ~white_bridge, distance)
+        details.update(white_bridge_splits=white_bridge_splits,
+                       white_bridge_groups=separated_rim_groups(source_labels, labels, white_bridge),
+                       separation_rim_only_pixels=prior['separation_rim_only_pixels'] + int(white_bridge.sum()),
+                       separation_artwork_pixels=prior['separation_artwork_pixels'])
+    if details['separation_artwork_pixels'] and seam.any():
+        groups = numbered_seam_groups(labels, seam, 12)
+        details['unsafe_split_stickers'] = sorted({number for group in groups for number in group})
     if recovered:
         details['reconstructed_pale_contours'] = True
         details['recovered_open_ribbons'] = recovered
@@ -2092,13 +2695,11 @@ def find_silhouettes(rgba, grid=None, protected_artwork=None):
     if (background == 'source_alpha' and not inferred_split and seam.any()
             and not details['separation_artwork_pixels']
             and details['separation_rim_only_pixels'] == details['separation_seam_pixels']):
-        joined_sets = 0
-        for index in np.unique(source_labels[seam]):
-            if index:
-                surviving = np.unique(labels[(source_labels == index) & (labels > 0)])
-                joined_sets += len(surviving) > 1
-        if joined_sets:
-            details['separated_rim_sets'] = joined_sets
+        groups = separated_rim_groups(source_labels, labels, seam)
+        if groups:
+            details.update(separated_rim_sets=len(groups), separated_rim_groups=groups)
+            if verified_seam is not None:
+                verified_seam[:] = seam & ~core
     return core, details, mask
 
 
@@ -2187,9 +2788,18 @@ def attach_fragments(rgba, mask, owners, background, guided=False, protected_art
                 offsets = distances[ys, xs]
                 # A thin fragment running parallel to the proven cut edge is
                 # the old rim's outer trace, even when the matte tinted it.
-                follows_rim = (2 <= separation <= 8 and np.ptp(offsets) <= 3
+                rgb = pixels[:, :3]
+                tinted_matte = (rgb.min(axis=1) >= 125) & (np.ptp(rgb, axis=1) <= 55)
+                reach = 12 if tinted_matte.mean() >= .90 else 8
+                follows_rim = (2 <= separation <= reach and np.ptp(offsets) <= 3
                                and not ndi.binary_erosion(fragment, EIGHT).any())
-                if follows_rim or washed_out.mean() >= .65:
+                # Some old rims carry a sliver of saturated edge print.
+                # A thin strip at a consistent offset is still rim debris.
+                thin_standoff = (8 <= separation <= 24 and max(fragment.shape) >= 24
+                                 and max(fragment.shape) >= 5 * min(fragment.shape)
+                                 and np.ptp(offsets) <= 6
+                                 and not ndi.binary_erosion(fragment, EIGHT, iterations=2).any())
+                if follows_rim or thin_standoff or washed_out.mean() >= .65:
                     continue
             narrow = min(fragment.shape) <= 4
             small = len(pixels) < 36
@@ -2654,38 +3264,203 @@ def recover_patchy_panel_rims(rgba, width, *, panel_already_traced=False, finish
     return removed, int(fringe.sum())
 
 
-def strip_to_printed_keyline(rgb, mask, width):
+def strip_to_printed_keyline(rgb, mask, width, *, require_dark=False, residual=False):
     """Use a closed printed contour only when a distinct pale rim surrounds it."""
     high = rgb.max(axis=2)
     low = rgb.min(axis=2)
     chroma = high - low
     depth = ndi.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]
-    ink = mask & ((high <= 135) | (chroma >= 65)) & (depth <= width)
+    ink = ((high <= 135) & (chroma <= 35)) if require_dark else ((high <= 135) | (chroma >= 65))
+    ink &= mask & (depth <= width)
     if ink.sum() < 40:
         return mask
     closed = ndi.binary_closing(np.pad(ink, 2), EIGHT, iterations=2)[2:-2, 2:-2]
     enclosed = ndi.binary_fill_holes(closed, EIGHT) & mask
     if enclosed.sum() < .78 * mask.sum():
         return mask
-    core = mask & ndi.binary_dilation(enclosed, EIGHT)
+    if require_dark:
+        inset = ndi.binary_erosion(enclosed, EIGHT, iterations=7)
+        inside = inset & ~ndi.binary_erosion(inset, EIGHT, iterations=5)
+        if not inside.any() or np.mean((high[inside] <= 135) & (chroma[inside] <= 35)) > .45:
+            return mask
+    pale = (low >= 185) & (high >= 221) & (chroma <= 45)
+    expanded = ndi.binary_dilation(enclosed, EIGHT)
+    core = (enclosed | (expanded & ~pale)) & mask if require_dark else expanded & mask
     rim = mask & ~core
     if not rim.any() or ndi.label(core, EIGHT)[1] != 1:
         return mask
-    pale = (low >= 185) & (high >= 221) & (chroma <= 45)
     edge = (depth == 1) & pale
     if edge.sum() < 40:
         return mask
     distance = ndi.distance_transform_edt(~enclosed)
     thin, typical, thick = np.percentile(distance[edge], [10, 50, 90])
-    if not 2 <= thin <= typical <= width or typical < 4 or thick > 1.6 * typical:
+    if (not (1 if residual else 2) <= thin <= typical <= width
+            or typical < (2 if residual else 4) or thick > (2 if residual else 1.6) * typical):
         return mask
-    swatch = (depth > 2) & (depth <= 4) & rim
+    swatch = (depth > (0 if residual else 2)) & (depth <= 4) & rim
     if not swatch.any() or pale[rim].mean() < .90 or pale[swatch].mean() < .90:
         return mask
     exterior_ink = (chroma > 45) | (high < 135)
     if np.any(rim & exterior_ink):
         return mask
     return exterior_rim_only(mask, core, width)
+
+
+def trim_residual_keyline_rims(rgba, width):
+    """Recheck printed boundaries exposed by the first matte and rim pass."""
+    from border_polish import pale_overhang_at_keyline
+
+    owners, _ = ndi.label(rgba[..., 3] > 0, EIGHT)
+    trimmed = []
+    for label, box in enumerate(ndi.find_objects(owners), 1):
+        member = owners[box] == label
+        tile = rgba[box]
+        if min(member.shape) < 55:
+            continue
+        rgb = tile[..., :3]
+        core = strip_to_printed_keyline(rgb, member, width, require_dark=True, residual=True)
+        method = 'residual closed keyline'
+        cut = member & ~core
+        if cut.any():
+            # A narrow second outline can be attached to the verified
+            # keyline by a few pixels and survive the pale band cut.
+            y, x = np.ogrid[-3:4, -3:4]
+            opened = ndi.binary_opening(np.pad(core, 3), x*x + y*y <= 9)[3:-3, 3:-3]
+            fringe, _ = ndi.label(core & ~ndi.binary_fill_holes(opened, EIGHT), EIGHT)
+            neutral = np.ptp(rgb, axis=2) <= 12
+            for index, region in enumerate(ndi.find_objects(fringe), 1):
+                extra = fringe[region] == index
+                if (45 <= extra.sum() <= 300 and neutral[region][extra].all()
+                        and max(axis.stop - axis.start for axis in region) >= 18):
+                    cut[region] |= extra
+            if ndi.label(member & ~cut, EIGHT)[1] != 1:
+                cut = member & ~core
+        else:
+            method = 'residual straight keyline'
+            low, high = rgb.min(axis=2), rgb.max(axis=2)
+            pale = (low >= 165) & (high - low <= 42)
+            ink = high <= 135
+            for side in range(4):
+                part = np.rot90(member, side)
+                light = np.rot90(pale, side)
+                dark = np.rot90(ink, side)
+                x = np.arange(part.shape[1])
+                edge = np.max(np.where(part, x, -1), axis=1)
+                local = pale_overhang_at_keyline(part, light, dark, edge, 0, baked_matte=True)
+                leading = np.max(np.where(part & dark, x, -1), axis=1)
+                # A narrow transparent line can isolate an old rim from
+                # the printed outline except at its ends.
+                exterior = (x > leading[:, None]) & (x <= edge[:, None])
+                gapped = np.any(exterior & ~part, axis=1) & ((edge - leading) <= min(8, width))
+                gapped &= (leading >= 0) & ~np.any(exterior & part & ~light, axis=1)
+                if gapped.sum() >= max(45, .25 * len(edge)):
+                    stable = ndi.uniform_filter1d(gapped.astype(float), size=15) >= .60
+                    local |= part & exterior & (gapped & stable)[:, None]
+                cut |= np.rot90(local, -side)
+            cut = keep_print_connected(member, cut, pale)
+        if cut.any():
+            tile[cut] = 0
+            trimmed.append({'source_label': label, 'method': method, 'removed_pixels': int(cut.sum())})
+    return trimmed
+
+
+def strip_rim_from_cream_panel(rgba, mask, width):
+    """Trace a cream printed face and colored edge inside an irregular white rim."""
+    if width < 8 or min(mask.shape) < 80:
+        return mask
+    rgb = rgba[..., :3]
+    low, high = rgb.min(axis=2), rgb.max(axis=2)
+    chroma = high - low
+    paper = (low >= 215) & (chroma <= 27) & (rgb[..., 0].astype(np.int16) - rgb[..., 2] >= 5)
+    printed = (chroma >= 60) | (high <= 165)
+    if np.count_nonzero(paper & mask) < .35 * mask.sum():
+        return mask
+    # The cream shade and saturated panels identify the artwork across a
+    # gray transition that can otherwise be mistaken for a second keyline.
+    pad = 10
+    seed = mask & (paper | printed) & (rgba[..., 3] >= 190)
+    opened = ndi.binary_opening(np.pad(seed, pad), EIGHT, iterations=3)
+    closed = ndi.binary_closing(opened, EIGHT, iterations=6)[pad:-pad, pad:-pad]
+    labels, count = ndi.label(ndi.binary_fill_holes(closed, EIGHT), EIGHT)
+    if not count:
+        return mask
+    body = labels == np.bincount(labels.ravel())[1:].argmax() + 1
+    box, = ndi.find_objects(body.astype(np.uint8))
+    if body[box].mean() < .96 or paper[body & ~ndi.binary_erosion(body, EIGHT)].mean() < .40:
+        return mask
+
+    # Smooth the sampled contour and carry the straight sides across short
+    # gaps where the cream panel blends into the old white rim.
+    x = np.arange(mask.shape[1])
+    left = np.where(body, x, len(x)).min(axis=1)
+    right = np.where(body, x, -1).max(axis=1)
+    rows = box[0]
+    middle = slice(rows.start + 20, rows.stop - 20)
+    for side in (left, right):
+        typical = round(np.median(side[middle]))
+        if np.mean(abs(side[middle] - typical) <= 2) < .90:
+            return mask
+        side[rows] = ndi.median_filter(side[rows], size=5, mode='nearest')
+        side[middle] = typical
+    core = mask & ((x >= left[:, None]) & (x <= right[:, None]) | printed)
+    rim = mask & ~core
+    if not .80 * mask.sum() <= core.sum() <= .95 * mask.sum():
+        return mask
+    white = (low >= 240) & (chroma <= 14)
+    if white[rim].mean() < .77 or np.any(rim & ndi.binary_fill_holes(core, EIGHT)):
+        return mask
+    distance = ndi.distance_transform_edt(~core)
+    edge = mask & ~ndi.binary_erosion(mask, EIGHT)
+    if (distance[rim].max() > width or np.median(distance[edge]) < 7
+            or ndi.label(core, EIGHT)[1] != 1):
+        return mask
+    return core
+
+
+def strip_asymmetric_cream_rim(rgba, member, width):
+    """Recover a rectangular cream face where one side is already bare."""
+    if width < 8 or min(member.shape) < 90:
+        return member
+    rgb = rgba[..., :3]
+    low = rgb.min(axis=2)
+    chroma = np.ptp(rgb, axis=2)
+    cream = (low >= 215) & (low <= 250) & (rgb[..., 0].astype(np.int16) - rgb[..., 2] >= 4)
+    if (cream & member).sum() < .30 * member.sum():
+        return member
+    ink = (low < 190) | (chroma >= 40)
+    seed = member & (rgba[..., 3] >= 192) & (cream | ink)
+    opened = ndi.binary_opening(np.pad(seed, 7), EIGHT, iterations=2)
+    closed = ndi.binary_closing(opened, EIGHT, iterations=5)[7:-7, 7:-7]
+    face = ndi.binary_fill_holes(closed, EIGHT) & member
+    if not .80 * member.sum() <= face.sum() <= .96 * member.sum():
+        return member
+    box = ndi.find_objects(face.astype(np.uint8))[0]
+    if face[box].mean() < .96 or ndi.label(face, EIGHT)[1] != 1:
+        return member
+
+    depths = []
+    for side in range(4):
+        inner = np.rot90(face, side)
+        outer = np.rot90(member, side)
+        middle = slice(len(inner) // 5, len(inner) * 4 // 5)
+        samples = inner.argmax(axis=1)[middle] - outer.argmax(axis=1)[middle]
+        depth = np.median(samples)
+        if np.mean(abs(samples - depth) <= 2) < .90:
+            return member
+        depths.append(depth)
+    bare, *rim = sorted(depths)
+    if bare > 2 or min(rim) < 7 or max(rim) > width or max(rim) - min(rim) > 3:
+        return member
+
+    cut = member & ~face
+    pale = (low >= 228) & (chroma <= 28)
+    if pale[cut].mean() < .90:
+        return member
+    # Preserve contrasting print beside the recovered face. A dark trace
+    # confined to the outside edge can belong to the old border.
+    depth = ndi.distance_transform_edt(np.pad(member, 1))[1:-1, 1:-1]
+    face |= member & ~pale & (depth > 3)
+    return exterior_rim_only(member, face, width)
 
 
 def strip_partial_pale_rim(rgb, mask, width):
@@ -2788,13 +3563,17 @@ def strip_neutral_rim_from_tinted_paper(rgb, mask, width):
     paper = (low >= 210) & (chroma >= 13)
     if np.count_nonzero(paper & mask) < .20 * mask.sum():
         return mask
-    print_pixels = mask & ((chroma >= 13) | (high <= 112))
-    closed = ndi.binary_closing(np.pad(print_pixels, 1), EIGHT)[1:-1, 1:-1]
-    labels, count = ndi.label(closed, EIGHT)
-    if count == 0:
-        return mask
-    body = labels == (np.bincount(labels.ravel())[1:].argmax() + 1)
-    core = ndi.binary_fill_holes(body, EIGHT) & mask
+
+    def trace_panel(member, minimum_chroma):
+        print_pixels = member & ((chroma >= minimum_chroma) | (high <= 112))
+        closed = ndi.binary_closing(np.pad(print_pixels, 1), EIGHT)[1:-1, 1:-1]
+        labels, count = ndi.label(closed, EIGHT)
+        if not count:
+            return member
+        body = labels == (np.bincount(labels.ravel())[1:].argmax() + 1)
+        return ndi.binary_fill_holes(body, EIGHT) & member
+
+    core = trace_panel(mask, 13)
     rim = mask & ~core
     if not .85 * mask.sum() <= core.sum() <= .96 * mask.sum():
         return mask
@@ -2808,10 +3587,20 @@ def strip_neutral_rim_from_tinted_paper(rgb, mask, width):
     thin, typical, thick = np.percentile(ndi.distance_transform_edt(~core)[edge], [10, 50, 90])
     if not 4 <= typical <= width or thick - thin < 7:
         return mask
+    # A brighter cream layer can overlap the neutral rim's chroma range.
+    # Refine the confirmed paper boundary only where the candidate drops
+    # a shallow, distinctly lighter band and leaves the darker print intact.
+    panel = trace_panel(core, 18)
+    extra = core & ~panel
+    light_cream = (low >= 223) & (chroma <= 20)
+    if (100 <= extra.sum() <= .015 * core.sum() and light_cream[extra].mean() >= .98
+            and low[extra].min() >= 205 and chroma[extra].max() <= 23
+            and ndi.distance_transform_edt(~panel)[extra].max() <= min(10, width)):
+        core = panel
     return exterior_rim_only(mask, core, width)
 
 
-def strip_uniform_alpha_rim(rgba, mask, width):
+def strip_uniform_alpha_rim(rgba, mask, width, *, seam_neighborhood=None):
     """Measure a continuous rim along a transparent source contour."""
     if width < 4 or min(mask.shape) < 55:
         return mask
@@ -2826,7 +3615,12 @@ def strip_uniform_alpha_rim(rgba, mask, width):
     bands = distance.astype(np.intp)
     pale = (low >= 218) & (chroma <= 22)
     ink = (high < 188) | (chroma >= 48)
-    shell = mask & (bands >= 2) & (bands <= width + 2)
+    # A verified split may already expose print along part of the edge.
+    # Measure the rim on the undisturbed contour.
+    undisturbed = mask if seam_neighborhood is None else mask & ~seam_neighborhood
+    shell = undisturbed & (bands >= 2) & (bands <= width + 2)
+    if not shell.any():
+        return mask
     depths = bands[shell]
     counts = np.bincount(depths, minlength=width + 3)
     light = np.bincount(depths, weights=pale[shell], minlength=len(counts)) / np.maximum(counts, 1)
@@ -2867,7 +3661,7 @@ def strip_uniform_alpha_rim(rgba, mask, width):
         return mask
     # A continuous pale collar must also be present locally. A global
     # histogram alone could conceal a bare, deliberately colored side.
-    collar = mask & (distance >= 2) & (distance < edge - 1)
+    collar = undisturbed & (distance >= 2) & (distance < edge - 1)
     # Canonical opaque borders already have a more precise color-based
     # path. This fallback uses the continuous alpha contour when the
     # original rim is lightly translucent throughout.
@@ -2884,17 +3678,28 @@ def strip_uniform_alpha_rim(rgba, mask, width):
         return mask
     removable = mask & (distance < edge)
     strong_print = (alpha >= 192) & ink
-    if ndi.binary_opening(removable & strong_print & (distance < edge - 2), EIGHT).sum() > allowance:
+    if ndi.binary_opening(removable & strong_print & undisturbed & (distance < edge - 2), EIGHT).sum() > allowance:
         return mask
     # Preserve the antialiased print transition even where it arrives
     # slightly before the measured depth.
     retained_ink = (strong_print & (distance >= 2)) | gaps
+    if seam_neighborhood is not None:
+        retained_ink |= seam_neighborhood & ~pale
     core = mask & (~removable | retained_ink)
     parts, count = ndi.label(core, EIGHT)
     if count != 1:
         areas = np.bincount(parts.ravel())
         largest = areas[1:].argmax() + 1 if count else 0
         flakes = core & (parts != largest)
+        if seam_neighborhood is not None:
+            # Measuring away from a verified seam can leave gray matte
+            # provisionally protected on the seam side of the rim. Discard
+            # only detached fragments entirely within that outer band.
+            matte = seam_neighborhood & (low >= 180) & (chroma <= 25) & (distance < edge - 4)
+            disqualified = np.bincount(parts[flakes & ~matte], minlength=len(areas)) > 0
+            seam_fragments = flakes & ~disqualified[parts]
+            core &= ~seam_fragments
+            flakes &= ~seam_fragments
         # A measured rim can cross a few isolated stipple dots. Keep those
         # dots and the original pixels between them and the adjoining ink.
         if count and np.all((areas[parts][flakes] <= 8) & (distance[flakes] >= edge - 3)):
@@ -3142,19 +3947,20 @@ def shared_white_rims(rgba, width, *, cream_patch=None, layered_only=False):
 
 
 def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=False,
-                     detect_tinted=False, ivory_only=False, protected_artwork=None):
+                     detect_tinted=False, ivory_only=False, protected_artwork=None, verified_seam=None):
     """Find existing die-cut material separately for each sticker."""
     replaced = []
     rim_pixels = np.zeros(owners.shape, dtype=bool)
     if width:
+        seam_neighborhood = (ndi.binary_dilation(verified_seam, EIGHT, iterations=width)
+                             if verified_seam is not None and verified_seam.any() else None)
         boxes = ndi.find_objects(owners)
         under_white = {}
         for index, box in enumerate(boxes, 1):
             if box is None:
                 continue
             local = owners[box]
-            if protected_artwork is not None and np.any(protected_artwork[box] & (local == index)):
-                continue
+            protected = protected_artwork is not None and np.any(protected_artwork[box] & (local == index))
             labels, _ = ndi.label(local == index, EIGHT)
             removed = 0
             baked_paper_pixels = 0
@@ -3175,9 +3981,19 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                 original = labels[region] == component
                 pixels = rgba[box][region]
                 rgb = pixels[..., :3]
+                keyline = strip_to_printed_keyline(rgb, original, width, require_dark=True)
+                if keyline is not original:
+                    rim = original & ~keyline
+                    rim_pixels[box][region] |= rim
+                    count = int(rim.sum())
+                    printed_keyline_rim_pixels += count
+                    removed += count
+                    continue
+                if protected:
+                    continue
                 core = original
                 if not ivory_only:
-                    extrapolated = extrapolate_rim_over_white(rgb, original, width) if detect_tinted else None
+                    extrapolated = extrapolate_rim_over_white(pixels, original, width) if detect_tinted else None
                     if extrapolated is not None:
                         rim, _ = extrapolated
                         rim_pixels[box][region] |= rim
@@ -3212,6 +4028,11 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                                 uniform = exterior_rim_only(original, measured, width)
                                 if uniform is not original:
                                     break
+                    if detect_tinted and uniform is original and seam_neighborhood is not None:
+                        nearby = seam_neighborhood[box][region]
+                        if nearby[original].any():
+                            uniform = strip_uniform_alpha_rim(pixels, original, width,
+                                                              seam_neighborhood=nearby)
                     if uniform is not original:
                         rim = original & ~uniform
                         rim_pixels[box][region] |= rim
@@ -3284,6 +4105,11 @@ def strip_owner_rims(rgba, owners, width, paper_color=None, clean_join_residue=F
                     count = int((core & ~paper_core).sum())
                     neutral_paper_rim_pixels += count
                     core = paper_core
+                if detect_tinted:
+                    cream_panel = strip_rim_from_cream_panel(pixels, original, width)
+                    if cream_panel is not original and not (cream_panel & ~core).any():
+                        neutral_paper_rim_pixels += int((core & ~cream_panel).sum())
+                        core = cream_panel
                 if core is original:
                     partial = strip_partial_pale_rim(rgb, original, width)
                     partial_pale_rim_pixels += int((original & ~partial).sum())
@@ -3362,8 +4188,11 @@ def trim_pale_projections(rgb, core, width, radius=8):
 
 
 def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24, protected_artwork=None):
+    verified_seam = None
     if anchors is None:
-        core, details, mask = find_silhouettes(rgba, grid, protected_artwork=protected_artwork)
+        verified_seam = np.zeros(rgba.shape[:2], dtype=bool) if max_trim else None
+        core, details, mask = find_silhouettes(rgba, grid, protected_artwork=protected_artwork,
+                                              verified_seam=verified_seam)
         owners, _ = ndi.label(core, EIGHT)
         if (details['background'] == 'solid' and details.get('separation_inferred_gap')
                 and np.median(rgba[0, :, :3]) > 225):
@@ -3413,7 +4242,8 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24, protected_artwork=
     rim_source = rgba if details['background'] == 'source_alpha' else np.where(owners[..., None] > 0, rgba, 0)
     rim_pixels, replaced = strip_owner_rims(rim_source, owners, max_trim, paper_color, clean_join_residue,
                                            detect_tinted=details['background'] == 'source_alpha',
-                                           ivory_only=ivory_only, protected_artwork=protected_artwork)
+                                           ivory_only=ivory_only, protected_artwork=protected_artwork,
+                                           verified_seam=verified_seam)
     if max_trim and details['background'] == 'source_alpha':
         by_owner = {item['source_label']: item for item in replaced}
         for index, box in enumerate(ndi.find_objects(owners), 1):
@@ -3431,7 +4261,10 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24, protected_artwork=
         isolated = rgba.copy()
         isolated[(owners == 0) | rim_pixels] = 0
         rim_pixels |= white_fringe_mask(isolated)
+    clean_white_rims = set()
     if replaced and details['background'] == 'source_alpha':
+        from border_polish import rim_widths
+
         stripped = rgba.copy()
         stripped[rim_pixels] = 0
         vicinity = ndi.binary_dilation(rim_pixels, EIGHT, iterations=min(3, max_trim))
@@ -3447,8 +4280,20 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24, protected_artwork=
                 continue
             index = rim['source_label']
             box = boxes[index - 1]
-            core = (owners[box] == index) & ~rim_pixels[box]
-            tabs = core & ~trim_pale_projections(rgba[box][..., :3], core, max_trim)
+            member = owners[box] == index
+            cut = rim_pixels[box] & member
+            core = member & ~cut
+            pixels = rgba[box]
+            if np.all(pixels[cut, :3] == 255):
+                measured = rim_widths(np.where(member, pixels[..., 3], 0), core)
+                if len(measured):
+                    thin, typical, thick = np.percentile(measured, (5, 50, 95))
+                    if 3 <= typical <= 10 and thick - thin <= 1:
+                        # The separated sticker already had a clean white
+                        # collar. The paper newly exposed below it is print.
+                        clean_white_rims.add(index)
+                        continue
+            tabs = core & ~trim_pale_projections(pixels[..., :3], core, max_trim)
             if index < len(residue_by_owner) and residue_by_owner[index] >= 60:
                 tabs |= residue[box] & (owners[box] == index)
             if tabs.any():
@@ -3459,7 +4304,8 @@ def prepare_tiles(rgba, grid=None, anchors=None, max_trim=24, protected_artwork=
     if replaced:
         from border_polish import pale_edge_ridges
 
-        eligible = [item['source_label'] for item in replaced if not item.get('uniform_alpha_rim_pixels')]
+        eligible = [item['source_label'] for item in replaced
+                    if not item.get('uniform_alpha_rim_pixels') and item['source_label'] not in clean_white_rims]
         exposed = np.where(np.isin(owners, eligible), owners, 0)
         tabs = pale_edge_ridges(rgba, labels=exposed, tabs_only=True)
         if tabs.any():

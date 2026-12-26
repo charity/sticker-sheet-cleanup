@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Sticker Sheet Cleanup command-line utility."""
 from __future__ import annotations
-import argparse, base64, hashlib, io, json, math, os, shlex, sys, tempfile
+import argparse, base64, hashlib, io, json, math, os, re, shlex, sys, tempfile
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 from PIL.PngImagePlugin import PngInfo
 from scipy import ndimage as ndi
+
+from sticker_numbering import (ReviewRequired, number_rim_groups, number_sticker_boxes,
+                               numbered_seam_groups, numbered_stickers, sticker_subject)
 
 __version__ = "029-rc5"
 
@@ -223,17 +226,15 @@ def process_exterior(path, output_dir=None, max_width=5, preview=False):
         output.save(destination)
     return destination, stats
 
-class ReviewRequired(ValueError):
-    """The image cannot be processed confidently with the selected settings."""
-
-
 class StageValidationError(ReviewRequired):
     """Stop before passing an invalid result on to the next stage."""
 
 
-def require_sticker_count(stage, actual, expected):
+def require_sticker_count(stage, actual, expected, *, joined_stickers=()):
     if expected is not None and actual != expected:
-        raise StageValidationError(f'{stage}: Expected {expected} separate stickers, found {actual}. '
+        groups = ', '.join(sticker_subject(group) for group in joined_stickers)
+        cuts = f' Verified rim cuts involved {groups}.' if groups else ''
+        raise StageValidationError(f'{stage}: Expected {expected} separate stickers, found {actual}.{cuts} '
                                    'Check the numbered --plan and specify the correct --grid if needed.')
 
 
@@ -241,7 +242,9 @@ def validate_segmentation(details, expected=None, *, guided=False):
     require_sticker_count('Sticker boundaries', details['sticker_count'], expected)
     if (not guided and details['background'] == 'source_alpha'
             and details.get('separation_pixels') and details.get('separation_artwork_pixels')):
-        raise StageValidationError('Sticker boundaries: the proposed split crosses printed artwork. '
+        subject = sticker_subject(details.get('unsafe_split_stickers', ()))
+        where = f' between {subject}' if subject else ''
+        raise StageValidationError(f'Sticker boundaries: the proposed split{where} crosses printed artwork. '
                                    'Review the join or supply one --anchors center per sticker.')
 
 STRUCTURE = np.ones((3, 3), bool)
@@ -378,14 +381,18 @@ def extract_core(rgba, mode, levels=(), min_area=32, max_trim=24):
                   'removed_thin_fragments': removed_fragments,
                   'removed_pixels': int(removed.sum()), 'maximum_trim_distance': round(trim_depth, 2)}
 
-def valid_spacing(owners, gap=5):
+def spacing_conflicts(owners, gap=5):
     """Different subject pixels need at least gap empty pixels along both axes."""
     maximum = ndi.maximum_filter(owners, size=2 * gap + 1, mode='constant', cval=0)
     occupied = owners > 0
     minimum = ndi.minimum_filter(np.where(occupied, owners, np.iinfo(np.int32).max),
                                  size=2 * gap + 1, mode='constant',
                                  cval=np.iinfo(np.int32).max)
-    return not np.any(occupied & ((minimum != owners) | (maximum != owners)))
+    return occupied & ((minimum != owners) | (maximum != owners))
+
+
+def valid_spacing(owners, gap=5):
+    return not spacing_conflicts(owners, gap).any()
 
 def nudge_touching_sticker(items, positions, width, height, gap, limit):
     """Resolve a small conflict by shifting a single sticker."""
@@ -428,10 +435,11 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             logo_inches=.5, logo_corner='bottom-left', pieces=None, reuse_borders=False,
             redraw_source_contours=False, replace_tinted_rims=(), source_rim_reasons=None,
             contour_scale=1.6, nudge_rim_joins=False, artwork_only=False, keep_layout=False,
-            allow_close_rims=False, preserve_composition=False, cap_rim=False, smooth_rim=True):
+            allow_close_rims=False, preserve_composition=False, cap_rim=False, smooth_rim=True,
+            source_sticker_numbers=None, grid=None, track_stickers=False):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
     from border_polish import (finish_straight_keylines, has_finished_rim, inspect_border, new_rim_pinholes,
-                              redraw_existing_contour, smooth_edge)
+                              redraw_existing_contour, rim_surface_defects, round_radiated_rim_notches, smooth_edge)
 
     source_rim_reasons = source_rim_reasons or {}
     if gap < 3:
@@ -446,6 +454,11 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         labels, _ = label_components(core)
         pieces = [(box, labels[box] == index, None)
                   for index, box in enumerate(ndi.find_objects(labels), 1)]
+    numbering_grid = grid if grid and sum(grid) == len(pieces) else None
+    numbers = source_sticker_numbers or {
+        label: number for number, (_, _, label, _) in
+        enumerate(number_sticker_boxes([piece[0] for piece in pieces], numbering_grid), 1)
+    }
     if reuse_borders:
         source_alpha = np.pad(rgba[..., 3], border + 2)
         source_components = []
@@ -458,6 +471,7 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             source_components.append((source_labels, ndi.find_objects(source_labels),
                                       np.bincount(source_labels[core])))
     items = []
+    rough_rim_stickers = []
     for i, (slices, local, bridge) in enumerate(pieces, 1):
         yy, xx = slices
         footprint = local if bridge is None else local | bridge
@@ -478,9 +492,11 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         polished = 0
         offset_x = offset_y = padding
         source_contour_used = False
+        verified_existing_contour = False
         reason = source_rim_reasons.get(i, reason)
+        white_trace = reason == 'white rim traced across white artwork'
         if (reuse_borders and border and i not in replace_tinted_rims
-                and i not in source_rim_reasons):
+                and (i not in source_rim_reasons or white_trace)):
             for source_labels, source_boxes, retained_by_component in source_components:
                 ids = np.unique(source_labels[slices][local])
                 if len(ids) != 1 or not ids[0] or retained_by_component[ids[0]] != local.sum():
@@ -494,7 +510,10 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                 old_artwork = np.zeros(member.shape, dtype=bool)
                 old_artwork[dy:dy + local.shape[0], dx:dx + local.shape[1]] = local
                 action, reason = inspect_border(old_tile, old_artwork, border)
-                finished = action == 'redraw' and has_finished_rim(old_tile, border)
+                finished = has_finished_rim(old_tile, border)
+                if white_trace and not finished:
+                    action, reason = 'redraw', source_rim_reasons[i]
+                    break
                 redrawn = None
                 if redraw_source_contours and action == 'redraw' and not finished:
                     redrawn = redraw_existing_contour(old_tile, old_artwork, border)
@@ -509,12 +528,16 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
                     reason = 'redrawn on existing thin die-cut contour'
                 if action == 'keep' or action == 'polish' or redrawn is not None:
                     source_contour_used = True
+                    verified_existing_contour = finished
                     ring = (tile[..., 3] > 0) & ~ndi.binary_fill_holes(old_artwork, STRUCTURE)
                     if finished:
                         ring &= np.all(tile[..., :3] == 255, axis=2)
                     offset_x, offset_y = dx, dy
                 break
-        if border and smooth_rim and not source_contour_used:
+        # A true rectangular cut has four intentional right angles. It
+        # has no contour steps to smooth.
+        rectangular_cut = envelope.sum() == local.size
+        if border and smooth_rim and not source_contour_used and not rectangular_cut:
             scale = max(contour_scale, 2.5) if i in replace_tinted_rims else contour_scale
             minimum_width = border - 1 if scale >= 3 else 0
             tile, polished = smooth_edge(tile, padded, force=True, scale=scale,
@@ -549,6 +572,91 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             # artwork-derived width remains the outer limit of the rebuild.
             tile[ring & ~rim_extent] = 0
             ring &= rim_extent
+        if border >= 3 and smooth_rim and not artwork_only:
+            protected = np.zeros(tile.shape[:2], dtype=bool)
+            protected[offset_y:offset_y + footprint.shape[0], offset_x:offset_x + footprint.shape[1]] = footprint
+            if verified_existing_contour:
+                # Light printed panels can make the inner color boundary
+                # ambiguous. Check the already measured white contour itself.
+                outer = ndi.binary_fill_holes(tile[..., 3] >= 128)
+                protected = ndi.binary_erosion(outer, STRUCTURE, iterations=border)
+            problems = rim_surface_defects(tile, protected, border)
+            if cap_rim and problems == 'rough rim edges or dents':
+                # Clipping to the requested radius can leave a small cusp.
+                # Try rounding just that section before replacing the rim.
+                candidate, rounded = round_radiated_rim_notches(tile, padded, rim_extent, border)
+                if not rim_surface_defects(candidate, padded, border):
+                    tile = candidate
+                    ring = (tile[..., 3] > 0) & ~envelope
+                    polished += rounded
+                    reason = 'rounded a rough section of the new rim'
+                    problems = None
+            if problems:
+                # Retry from the retained artwork. Do not keep the old contour.
+                tile = np.zeros((*padded.shape, 4), dtype=np.uint8)
+                nominal = ndi.binary_dilation(envelope, STRUCTURE, iterations=border) & ~envelope
+                tile[nominal] = 255
+                interior = tile[padding:padding + local.shape[0], padding:padding + local.shape[1]]
+                interior[local] = rgba[slices][local]
+                if bridge is not None:
+                    interior[bridge] = 255
+                tile, polished = smooth_edge(tile, padded, force=True, scale=3.5,
+                                             minimum_width=border - 1)
+                ring = (tile[..., 3] > 0) & ~envelope
+                if cap_rim:
+                    tile[ring & ~nominal] = 0
+                    ring &= nominal
+                if border > 2:
+                    exterior = ndi.binary_fill_holes(padded, STRUCTURE)
+                    collar = ndi.binary_dilation(exterior, STRUCTURE, iterations=border - 2) & ~exterior
+                    fill = collar & (tile[..., 3] < 128)
+                    tile[fill] = 255
+                    ring |= fill
+                remaining = rim_surface_defects(tile, padded, border)
+                if cap_rim and remaining == 'rough rim edges or dents':
+                    tile, rounded = round_radiated_rim_notches(tile, padded, nominal, border)
+                    polished += rounded
+                    ring = (tile[..., 3] > 0) & ~envelope
+                    remaining = rim_surface_defects(tile, padded, border)
+                    if remaining == 'rough rim edges or dents':
+                        profiles = (
+                            (1.5, .70, 3 * border + 1), (1.5, .80, border),
+                            (1.5, .65, border), (1.5, .85, border),
+                            (2.5, .65, 2 * border), (2.5, .75, 2 * border),
+                            (3.5, .65, 3 * border), (3.5, .75, 3 * border),
+                        )
+                        for scale, threshold, reach in profiles:
+                            candidate, rounded = round_radiated_rim_notches(
+                                tile, padded, nominal, border, threshold=threshold, reach=reach, scale=scale)
+                            if not rim_surface_defects(candidate, padded, border):
+                                tile = candidate
+                                polished += rounded
+                                ring = (tile[..., 3] > 0) & ~envelope
+                                remaining = None
+                                break
+                if remaining == 'pinholes in the rim':
+                    pinholes = new_rim_pinholes(tile, (envelope * 255).astype(np.uint8), padded, border)
+                    # Enclosed infill leaves the outer cut line unchanged.
+                    tile[pinholes] = 255
+                    ring |= pinholes
+                    polished += int(pinholes.sum())
+                    remaining = rim_surface_defects(tile, padded, border)
+                    if cap_rim and remaining == 'rough rim edges or dents':
+                        candidate, rounded = round_radiated_rim_notches(
+                            tile, padded, nominal, border, threshold=.65, reach=border)
+                        if not rim_surface_defects(candidate, padded, border):
+                            tile = candidate
+                            polished += rounded
+                            ring = (tile[..., 3] > 0) & ~envelope
+                            remaining = None
+                if remaining == 'rough rim edges or dents':
+                    # Only cosmetic roughness remains. The finished sheet
+                    # still has to pass artwork and spacing validation.
+                    rough_rim_stickers.append(numbers[i])
+                elif remaining:
+                    raise StageValidationError(f'Rim finish: sticker {numbers[i]} still has {remaining} after redraw.')
+                offset_x = offset_y = padding
+                action, reason = 'redraw', f'redrawn after detecting {problems}'
         visible_y, visible_x = np.nonzero(tile[..., 3])
         y0, y1 = visible_y.min(), visible_y.max() + 1
         x0, x1 = visible_x.min(), visible_x.max() + 1
@@ -612,7 +720,7 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         result = np.zeros((height, width, 4), np.uint8)
         owners = np.zeros((height, width), np.int32)
         placements = []
-        overlapping_rims = False
+        close_labels = set()
         for i, (item, (x, y)) in enumerate(zip(items, positions), 1):
             tile = item['tile']
             th, tw = tile.shape[:2]
@@ -625,7 +733,8 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             if np.any(owner[mask]):
                 if not allow_close_rims:
                     return None
-                overlapping_rims = True
+                close_labels.add(i)
+                close_labels.update(int(label) for label in np.unique(owner[mask]) if label)
             paint = mask & (tile[..., 3] >= target[..., 3]) if allow_close_rims else mask
             target[paint] = tile[paint]
             owner[mask] = i
@@ -641,19 +750,22 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             result[y:y + lh, x:x + lw][mask] = logo_tile[mask]
             owners[y:y + lh, x:x + lw][mask] = len(items) + 1
             logo_box = [x, y, x + lw, y + lh]
-        close_rims = overlapping_rims or not valid_spacing(owners, gap)
-        if close_rims and not allow_close_rims:
+        conflicts = spacing_conflicts(owners, gap)
+        close_labels.update(int(label) for label in np.unique(owners[conflicts]))
+        if close_labels and not allow_close_rims:
             return None
         if allow_close_rims:
             result[core] = rgba[core]
-        return result, placements, logo_box, close_rims
+        return result, placements, logo_box, close_labels
 
     offset_x, offset_y = (0, 0) if keep_layout else ((7 * k - w) // 2, (4 * k - h) // 2)
     positions = [(it['source_box'][0] - it['artwork_offset'][0] + offset_x,
                   it['source_box'][1] - it['artwork_offset'][1] + offset_y) for it in items]
     rendered = render(k, positions)
     if keep_layout and rendered is None:
-        raise ReviewRequired('The new rims would run off the canvas. Run --layout first.')
+        clipped = sticker_subject(numbers[item['source_label']] for item, (x, y) in zip(items, positions)
+                                  if x < 0 or y < 0 or x + item['tile'].shape[1] > w or y + item['tile'].shape[0] > h)
+        raise ReviewRequired(f'The new rims for {clipped} would run off the canvas. Run --layout first.')
     if rendered is None and (nudge_rim_joins or preserve_composition) and logo is None:
         adjusted = nudge_touching_sticker(items, positions, 7 * k, 4 * k, gap, 2 * border + gap)
         if adjusted is not None:
@@ -732,16 +844,20 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             k = max(k + 1, math.ceil(k * 1.04))
         if rendered is None:
             raise ReviewRequired('Could not create a separated 7:4 layout.')
-    result, placements, logo_box, close_rims = rendered
-    artwork_preserved, border_white = True, True
+    result, placements, logo_box, close_labels = rendered
+    close_stickers = sorted({numbers[items[label - 1]['source_label']] for label in close_labels
+                             if label <= len(items)})
+    border_white = True
+    changed_artwork = []
     for item, (x, y) in zip(items, positions):
         th, tw = item['tile'].shape[:2]
         target = result[y:y + th, x:x + tw]
         x0, y0, x1, y1 = item['source_box']
         mask = item['source_mask']
         ax, ay = item['artwork_offset']
-        artwork_preserved &= bool(np.array_equal(target[ay:ay+y1-y0, ax:ax+x1-x0][mask],
-                                                  rgba[y0:y1, x0:x1][mask]))
+        number = numbers[item['source_label']]
+        if not np.array_equal(target[ay:ay+y1-y0, ax:ax+x1-x0][mask], rgba[y0:y1, x0:x1][mask]):
+            changed_artwork.append(number)
         ring_mask = item['ring_mask']
         if allow_close_rims:
             ring_mask = ring_mask & ~core[y:y + th, x:x + tw]
@@ -751,19 +867,28 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
         acceptable_white = ((rim_colors.min(axis=1) >= 240).all() and
                             (np.ptp(rim_colors, axis=1) <= 9).all())
         if not acceptable_white or (item['border_action'] == 'redraw' and not pure_white):
-            raise RuntimeError('Final layout failed border color validation.')
-    if not artwork_preserved:
-        raise RuntimeError('Final layout failed artwork/border validation.')
+            raise RuntimeError(f'Final layout failed border color validation for sticker {number}.')
+    if changed_artwork:
+        raise RuntimeError(f'Final layout failed artwork/border validation for {sticker_subject(changed_artwork)}.')
+    artwork_preserved = True
     if artwork_only:
         # Find positions using the actual smoothed rims, then publish the bare
         # artwork at those positions for the separate add-rims pass.
         for item, (x, y) in zip(items, positions):
             th, tw = item['tile'].shape[:2]
             result[y:y + th, x:x + tw][item['ring_mask']] = 0
+    if track_stickers:
+        for item, placement in zip(items, placements):
+            depth = ndi.distance_transform_edt(np.pad(item['source_mask'], 1))[1:-1, 1:-1]
+            y, x = np.unravel_index(depth.argmax(), depth.shape)
+            left, top = placement['artwork_origin']
+            placement['artwork_point'] = [left + int(x), top + int(y)]
     height, width = result.shape[:2]
     return result, {'layout_repacked': repacked, 'placements': placements,
                     'size': [width, height], 'canvas_ratio': '7:4' if width * 4 == height * 7 else f'{width}:{height}',
-                    'minimum_transparent_gap_px': None if close_rims else gap, 'spacing_verified': not close_rims,
+                    'minimum_transparent_gap_px': None if close_labels else gap, 'spacing_verified': not close_labels,
+                    'close_rim_stickers': close_stickers, 'sticker_numbers': numbers,
+                    'rough_rim_stickers': sorted(rough_rim_stickers),
                     'logo_box': logo_box,
                     'dpi': k, 'print_size_inches': [7, 4],
                     'logo_corner': logo_corner if logo_box else None,
@@ -1489,43 +1614,8 @@ def process_file(path, output_dir=None, border=6, background='auto', preview=Fal
 # Public pipeline: stages can run separately or as a complete workflow.
 PLANNED_STAGES = ('make-transparent', 'strip-rims', 'layout', 'add-rims')
 STAGES = (*PLANNED_STAGES, 'inset', 'keyline', 'background', 'strip', 'border', 'separate', 'cleanup', 'polish')
+SELECTABLE_CLEANUP_STAGES = ('strip-rims', 'polish', 'cleanup')
 NEW_RIM_SMOOTHING = 3.2
-
-
-def numbered_stickers(owners, grid=None):
-    """Number separated components left to right within each row."""
-    return number_sticker_boxes(ndi.find_objects(owners), grid)
-
-
-def number_sticker_boxes(bounds, grid=None):
-    boxes = list(enumerate(bounds, 1))
-    boxes.sort(key=lambda item: (item[1][0].start + item[1][0].stop, item[1][1].start))
-    rows = []
-    if grid is not None:
-        if sum(grid) != len(boxes):
-            raise ReviewRequired(f'--grid specifies {sum(grid)} stickers, found {len(boxes)} separate stickers.')
-        start = 0
-        for count in grid:
-            rows.append(boxes[start:start + count])
-            start += count
-    else:
-        for item in boxes:
-            y = item[1][0]
-            if rows:
-                top = np.median([box[0].start for _, box in rows[-1]])
-                bottom = np.median([box[0].stop for _, box in rows[-1]])
-                overlap = min(y.stop, bottom) - max(y.start, top)
-                if overlap >= .5 * min(y.stop - y.start, bottom - top):
-                    rows[-1].append(item)
-                    continue
-            rows.append([item])
-
-    numbered = []
-    for row, items in enumerate(rows, 1):
-        items.sort(key=lambda item: item[1][1].start + item[1][1].stop)
-        for column, (label, box) in enumerate(items, 1):
-            numbered.append((row, column, label, box))
-    return numbered
 
 
 def cut_owners(rgba, grid=None):
@@ -1550,6 +1640,39 @@ def cut_owners(rgba, grid=None):
     return owners
 
 
+def parse_sticker_ranges(value):
+    """Parse selectors without expanding or sizing ranges before reading the sheet."""
+    ranges = []
+    for item in value.split(','):
+        match = re.fullmatch(r'([0-9]+)(?:-([0-9]+))?', item.strip())
+        if match:
+            first = int(match[1])
+            last = int(match[2]) if match[2] is not None else first
+            if 1 <= first <= last:
+                ranges.append(range(first, last + 1))
+                continue
+        raise argparse.ArgumentTypeError('Use positive sticker numbers or ascending ranges, such as 2,4-6.')
+    return ranges
+
+
+def sticker_range_text(numbers):
+    if isinstance(numbers, int):
+        return str(numbers)
+    if isinstance(numbers, range):
+        numbers = (numbers,)
+    return ','.join(str(item.start) if item.start == item.stop - 1
+                    else f'{item.start}-{item.stop - 1}' for item in numbers)
+
+
+def resolve_sticker_numbers(selection, count):
+    ranges = (range(selection, selection + 1),) if isinstance(selection, int) else selection
+    for item in ranges:
+        if item.start < 1 or item.stop - 1 > count:
+            number = item.start if item.start < 1 else max(item.start, count + 1)
+            raise ReviewRequired(f'Sticker {number} was requested, but only {count} separate stickers were found.')
+    return sorted({number for item in ranges for number in item})
+
+
 def draw_printed_keyline(rgba, width, grid=None, sticker=None, expects=None):
     """Recolor the outer edge of each existing white rim without changing alpha."""
     if width < 1:
@@ -1562,14 +1685,13 @@ def draw_printed_keyline(rgba, width, grid=None, sticker=None, expects=None):
     require_sticker_count('Input to --keyline', len(stickers), expects)
     if not stickers:
         raise ReviewRequired('No separate stickers were found for --keyline.')
-    if sticker is not None and not 1 <= sticker <= len(stickers):
-        raise ReviewRequired(f'Sticker {sticker} was requested, but only {len(stickers)} were found.')
+    selected = resolve_sticker_numbers(sticker, len(stickers)) if sticker is not None else range(1, len(stickers) + 1)
     gray = 160
     changed = 0
     skipped = []
     applied = {}
     for number, (_, _, label, box) in enumerate(stickers, 1):
-        if sticker is not None and number != sticker:
+        if number not in selected:
             continue
         tile = rgba[box]
         member = (owners[box] == label) & (tile[..., 3] > 0)
@@ -1588,7 +1710,7 @@ def draw_printed_keyline(rgba, width, grid=None, sticker=None, expects=None):
         changed += int(np.count_nonzero(line & ~existing))
         rgb[line] = gray
     if not applied:
-        raise ReviewRequired('No selected sticker has a continuous white rim for a keyline.')
+        raise ReviewRequired(f'No continuous white rim for a keyline on {sticker_subject(skipped)}.')
     details = {'stage': 'keyline', 'sticker_count': len(stickers), 'keyline_width_px': width,
                'keyline_pixels_changed': changed, 'keyline_widths_by_sticker': applied,
                'skipped_stickers': skipped}
@@ -1605,17 +1727,102 @@ def draw_printed_keyline(rgba, width, grid=None, sticker=None, expects=None):
     return details
 
 
+def run_polish_stage(rgba, border, gap, max_trim, log, grid=None, selected_sticker=None):
+    from border_polish import polish_sheet
+
+    polished, details = polish_sheet(rgba, border, gap, max_trim)
+    verify_polish_details(details, grid, selected_sticker)
+    log(f"Polished {details['polished_pixels']:,} outer border pixels")
+    return Image.fromarray(polished), details
+
+
+def verify_polish_details(details, grid=None, selected_sticker=None):
+    """Name polished or skipped stickers in the sheet's reading order."""
+    actions = details['border_actions']
+    bounds = []
+    for item in actions:
+        left, top, right, bottom = item['source_box']
+        bounds.append((slice(top, bottom), slice(left, right)))
+    ordered = number_sticker_boxes(bounds, grid if grid and sum(grid) == len(bounds) else None)
+    numbers = {}
+    skipped = []
+    for number, (_, _, position, _) in enumerate(ordered, 1):
+        item = actions[position - 1]
+        sticker = selected_sticker if selected_sticker is not None else number
+        numbers[item['source_label']] = sticker
+        item['sticker'] = sticker
+        if item['action'] == 'skip':
+            skipped.append(f'{sticker} ({item["reason"]})')
+    details['sticker_numbers'] = numbers
+    if 'unverified_polish_labels' in details:
+        affected = sorted({numbers[label] for label in details['unverified_polish_labels'] if label in numbers})
+        if affected:
+            label = 'sticker' if len(affected) == 1 else 'stickers'
+            raise StageValidationError(f'Polishing would change the outline count for {label} '
+                                       f'{", ".join(map(str, affected))}.')
+        raise StageValidationError('Polishing would change the number of visible outlines.')
+    if skipped:
+        label = 'sticker' if len(skipped) == 1 else 'stickers'
+        details['review_note'] = f'Skipped {label} {", ".join(skipped)} during polishing.'
+
+
 def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None,
-              *, expects=None, inset=None, rim_sticker=None, keyline=1, border_strategy='radiate'):
+              *, expects=None, inset=None, rim_sticker=None, keyline=1, border_strategy='radiate',
+              artwork_verified=False, anchors=None, join_seams=None, sticker_points=None,
+              between=None, allow_artwork_cut=False):
     log = verbose or (lambda message: None)
-    from silhouette import (coated_source_artwork, detached_contour_fringe, find_silhouettes, object_mask,
+    from silhouette import (attached_rim_traces, coated_source_artwork, detached_contour_fringe, find_silhouettes,
+                            fringe_across_verified_seam, object_mask,
                             recover_patchy_panel_rims,
-                            remove_edge_residue, shared_white_rims, strip_owner_rims, strip_perimeter_overlays,
+                            remove_edge_residue, restore_paper_under_edge_print, shared_white_rims,
+                            strip_asymmetric_cream_rim, strip_owner_rims, strip_perimeter_overlays, strip_to_printed_keyline,
                             stripped_rim_residue, thin_pale_edge_trace, trim_sampled_paper_rims,
-                            trim_sampled_rim_edges)
+                            trim_pale_overhangs_at_straight_print, trim_residual_keyline_rims, trim_sampled_rim_edges)
 
     rgba = np.array(image.convert('RGBA'))
     mask = rgba[..., 3] > 0
+    if rim_sticker is not None and step in SELECTABLE_CLEANUP_STAGES:
+        if not mask.any() or mask.all():
+            raise ReviewRequired(f'--{step} with --sticker needs visible artwork on transparency.')
+        owners = cut_owners(rgba, grid)
+        stickers = numbered_stickers(owners, grid)
+        require_sticker_count(f'Input to --{step}', len(stickers), expects)
+        numbers = resolve_sticker_numbers(rim_sticker, len(stickers))
+        distance, nearest = ndi.distance_transform_edt(owners == 0, return_indices=True)
+        nearby_owners = owners[tuple(nearest)]
+        reach = max_trim if step != 'cleanup' else 24
+        output = rgba.copy()
+        sticker_details = {}
+        for number in numbers:
+            label = stickers[number - 1][2]
+            # Include nearby unassigned fringe only if this sticker is closest.
+            selected = mask & (distance <= reach) & (nearby_owners == label)
+            isolated = np.where(selected[..., None], rgba, 0)
+            try:
+                if step == 'polish':
+                    processed, details = run_polish_stage(isolated, border, gap, max_trim, log, selected_sticker=number)
+                else:
+                    processed, details = run_stage(Image.fromarray(isolated), step, border, gap, max_trim, verbose=log)
+            except (ValueError, ReviewRequired) as exc:
+                raise type(exc)(f'Sticker {number}: {exc}') from exc
+            result = np.asarray(processed)
+            others = mask & ~selected
+            added = (result[..., 3] > 0) & ~mask
+            if len(numbers) > 1:
+                added &= nearby_owners == label
+            if added.any() and others.any():
+                added &= ~ndi.binary_dilation(others, STRUCTURE, iterations=gap)
+            affected = selected | added
+            output[affected] = result[affected]
+            if details.get('detached_debris_near_stickers'):
+                details['detached_debris_near_stickers'] = [number]
+            details.update(selected_sticker=number, sticker_count=len(stickers), separated_components=len(stickers))
+            sticker_details[number] = details
+        if len(numbers) == 1:
+            return Image.fromarray(output), sticker_details[numbers[0]]
+        return Image.fromarray(output), {'stage': step, 'sticker_count': len(stickers),
+                                        'separated_components': len(stickers), 'selected_stickers': numbers,
+                                        'selected_sticker_details': sticker_details}
     if step == 'keyline':
         details = draw_printed_keyline(rgba, keyline, grid, rim_sticker, expects)
         return Image.fromarray(rgba), details
@@ -1630,6 +1837,9 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
             raise ReviewRequired('No separate stickers were found for --cut.')
         if isinstance(inset, int):
             inset = dict.fromkeys(range(1, len(stickers) + 1), inset)
+        elif isinstance(next(iter(inset)), range):
+            resolve_sticker_numbers(inset, len(stickers))
+            inset = {number: width for group, width in inset.items() for number in group}
         if max(inset) > len(stickers):
             raise ReviewRequired(f'Sticker {max(inset)} was requested, but only {len(stickers)} separated stickers were found.')
         cuts = []
@@ -1649,10 +1859,45 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
     if step == 'make-transparent':
         result, details = run_stage(image, 'background', border, gap, max_trim, grid, log)
         details['stage'] = step
-        alpha = np.asarray(result)[..., 3]
+        transparent = np.array(result)
+        alpha = transparent[..., 3]
+        if details['background'] == 'source_alpha' and not (alpha == 0).any():
+            # Some exports leave a nearly invisible alpha floor over the canvas.
+            # Clear only the edge-connected floor, preserving low-alpha print.
+            exterior = connected_to_edge(alpha <= 8)
+            if exterior.any() and not exterior.all():
+                transparent[exterior] = 0
+                result = Image.fromarray(transparent)
         if not (alpha == 0).any() or not alpha.any():
             raise StageValidationError('Background removal did not leave visible artwork on transparency. '
                                        'Check the source background before stripping rims.')
+        if details['background'] != 'source_alpha' and anchors is None:
+            from silhouette import preserve_opaque_split_artwork
+
+            original = np.asarray(image.convert('RGBA'))
+            try:
+                core, recovered, foreground = find_silhouettes(original, grid)
+            except ValueError:
+                pass
+            else:
+                if recovered.get('separation_inferred_gap'):
+                    if recovered['background'] == 'solid' and np.median(original[0, :, :3]) > 225:
+                        owners, _ = label_components(core)
+                        owners, restored = preserve_opaque_split_artwork(original[..., :3], foreground, owners)
+                        # Leave a transparent single-pixel seam between the
+                        # recovered owners so the next stage can keep them apart.
+                        touching = ((ndi.maximum_filter(owners, size=3) != owners)
+                                    & (owners > 0) & ~core)
+                        core = (owners > 0) & ~touching
+                        recovered['recovered_foreground_pixels'] = restored
+                    result = Image.fromarray(np.where(core[..., None], original, 0))
+                    details.update(recovered)
+                elif recovered.get('reconstructed_pale_contours'):
+                    result = Image.fromarray(np.where(core[..., None], original, 0))
+                    details.update(recovered)
+        if anchors is not None:
+            details['sticker_count'] = len(anchors)
+            return result, details
         try:
             transparent = np.asarray(result)
             shared, protected = shared_white_rims(transparent, max_trim)
@@ -1670,8 +1915,77 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
         details.update(stage=step, background=background['background'])
         return result, details
     if step == 'strip-rims':
+        from silhouette import attach_fragments, connected_tiles, stray_margin_lines
+
+        if anchors is not None:
+            from silhouette import prepare_tiles
+
+            _, details, pieces = prepare_tiles(rgba, anchors=anchors, max_trim=max_trim)
+            validate_segmentation(details, expects, guided=True)
+            ownership = np.zeros(mask.shape, dtype=np.int32)
+            for label, (box, artwork, bridge) in enumerate(pieces, 1):
+                ownership[box][artwork | bridge] = label
+                rgba[box][bridge] = 255
+            seam = (ownership > 0) & (ndi.maximum_filter(ownership, size=3) != ownership)
+            rgba[(ownership == 0) | seam] = 0
+            details.update(stage=step, separated_components=ndi.label(rgba[..., 3] > 0, STRUCTURE)[1],
+                           removed_white_borders=details['replaced_white_borders'])
+            require_sticker_count('Guided rim stripping', details['separated_components'], len(anchors))
+            return Image.fromarray(rgba), details
         if mask.all():
             raise ValueError('Rim stripping needs a transparent background. Run --make-transparent first.')
+        from silhouette import recover_bare_printed_artwork
+
+        bare = recover_bare_printed_artwork(rgba)
+        if bare is not None:
+            artwork, joins = bare
+            owners, areas = label_components(artwork)
+            count = len(areas) - 1
+            if grid is None or sum(grid) == count:
+                groups = numbered_seam_groups(owners, joins, 6, grid)
+                require_sticker_count('Rim stripping', count, expects, joined_stickers=groups)
+                details = {'stage': step, 'sticker_count': count, 'separated_components': count,
+                           'old_rims_present': False, 'removed_white_borders': [],
+                           'detached_contour_fringe_pixels': int(np.count_nonzero(mask & ~artwork & ~joins))}
+                if groups:
+                    details['dark_outline_splits'] = groups
+                rgba[~artwork] = 0
+                traces = attached_rim_traces(rgba, max_trim)
+                rgba[traces] = 0
+                details['attached_rim_trace_pixels_removed'] = int(traces.sum())
+                return Image.fromarray(rgba), details
+        lines = stray_margin_lines(rgba[..., 3]) & (rgba[..., 3] >= 96)
+        rgba[lines] = 0
+        white_bridge_splits = 0
+        source_body_count = 0
+        white_bridge_stickers = []
+        strip_seams = np.zeros(mask.shape, dtype=bool)
+        white_bridge = np.zeros_like(strip_seams)
+        if max_trim and grid is None:
+            bridge = np.zeros(mask.shape, dtype=bool)
+            try:
+                shapes, source_details, _ = find_silhouettes(rgba, bridge_mask=bridge)
+            except ValueError:
+                pass
+            else:
+                if bridge.any():
+                    # Separate the verified join before measuring either
+                    # collar. Follow the cut a short distance into faint
+                    # perimeter material that can reconnect the outlines.
+                    alpha = rgba[..., 3]
+                    rgb = rgba[..., :3]
+                    light = (rgb.min(axis=2) >= 195) & (np.ptp(rgb, axis=2) <= 40)
+                    reach = ndi.distance_transform_edt(~bridge) <= min(max_trim, 24)
+                    exterior = ~shapes & (alpha < 192) & light
+                    trim = bridge | (reach & exterior)
+                    rgba[trim] = 0
+                    image = Image.fromarray(rgba)
+                    white_bridge_splits = source_details['white_bridge_splits']
+                    labels, _ = label_components(shapes)
+                    numbers = {label: number for number, (_, _, label, _) in enumerate(numbered_stickers(labels), 1)}
+                    white_bridge_stickers = number_rim_groups(source_details['white_bridge_groups'], numbers)
+                    source_body_count = source_details['sticker_count']
+                    white_bridge[:] = bridge
         coated = coated_source_artwork(rgba, max_trim, grid)
         shared, _ = shared_white_rims(rgba, max_trim, layered_only=coated is not None)
         if shared.any():
@@ -1684,10 +1998,24 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
                 f"{details['traced_white_rim_pixels']:,} pixels of old white rim")
         else:
             paper_trims = [] if shared.any() else trim_sampled_paper_rims(rgba, max_trim)
+            if paper_trims:
+                # The white rim supplies the evidence for separating joins.
+                # Preserve it until the split is applied to the source.
+                source = np.array(image.convert('RGBA'))
+                source[lines] = 0
+                try:
+                    _, before_trim, _ = find_silhouettes(source, grid)
+                except ValueError:
+                    pass
+                else:
+                    if before_trim.get('separated_rim_sets'):
+                        rgba = source
+                        paper_trims = []
             stripped, details = run_stage(Image.fromarray(rgba), 'strip-detected-rims',
-                                          border, gap, max_trim, grid, log)
+                                          border, gap, max_trim, grid, log, join_seams=strip_seams)
             rgba = np.array(stripped)
-        details['stage'] = step
+        details.update(stage=step, stray_margin_line_pixels_removed=int(lines.sum()),
+                       bridge_pixels=0, bridged_fragments=0)
         if paper_trims:
             details['sampled_paper_rim_trims'] = paper_trims
         if max_trim:
@@ -1710,98 +2038,423 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
             if recovered or matte:
                 details['recovered_panel_rim_pixels'] = recovered
                 details['detached_contour_fringe_pixels'] += matte
-            if details.get('shared_white_rim_pixels'):
+            if details.get('shared_white_rim_pixels') or details.get('separated_rim_sets'):
                 traces = detached_contour_fringe(rgba, max_trim, after_shared_rim=True, shared_rims=shared)
+                if details.get('separated_rim_sets'):
+                    # After removing a verified join, faint background islands
+                    # can remain disconnected far outside the sticker rims.
+                    alpha = rgba[..., 3]
+                    labels, count = ndi.label(alpha > 0, STRUCTURE)
+                    visible = np.bincount(labels[alpha > 12], minlength=count + 1) > 0
+                    traces |= (labels > 0) & ~visible[labels]
                 rgba[traces] = 0
                 details['detached_contour_fringe_pixels'] += int(traces.sum())
+        if coated is not None:
+            restored_paper = restore_paper_under_edge_print(rgba, np.asarray(image.convert('RGBA')))
+            if restored_paper:
+                details['restored_edge_print_backing_pixels'] = restored_paper
+            if max_trim:
+                keyline_trims = trim_residual_keyline_rims(rgba, max_trim)
+                if keyline_trims:
+                    details['residual_keyline_trims'] = keyline_trims
+                    owner_labels, _ = label_components(rgba[..., 3] > 0)
+                    details['sticker_numbers'] = {label: number for number, (_, _, label, _) in
+                                                  enumerate(numbered_stickers(owner_labels), 1)}
+                from silhouette import trim_coated_firm_rims
+
+                traced = trim_coated_firm_rims(rgba, np.asarray(image.convert('RGBA')), max_trim, grid)
+                details['traced_white_rim_pixels'] += traced
+        if max_trim:
+            rgba, correction = verify_stripped_artwork(rgba, max_trim, log)
+            details.update(correction)
         separated = ndi.label(rgba[..., 3] > 0, STRUCTURE)[1]
         if not separated:
             raise StageValidationError('Rim stripping left no visible artwork. Check the source and --max-trim.')
         expected = expects if expects is not None else sum(grid) if grid else None
-        require_sticker_count('Rim stripping', separated, expected)
-        details['separated_components'] = separated
+        alpha = rgba[..., 3]
+        faint = (alpha > 0) & (alpha < 96)
+        check_matte = bool(max_trim and (faint.mean() >= .035 or
+                                        (faint.any() and details.get('shared_white_rim_pixels'))))
+        apparent = max(source_body_count, details.get('apparent_sticker_count', 0))
+        trimmed = any(details.get(key) for key in
+                      ('removed_white_borders', 'shared_white_rim_pixels', 'sampled_paper_rim_trims'))
+        verified_body_count = None
+        inspect_fragments = 0 < apparent < separated or expected is not None and expected < separated
+        if max_trim and inspect_fragments and (trimmed or coated is not None or expected is not None):
+            try:
+                shapes, found, _ = find_silhouettes(rgba, grid)
+            except ValueError:
+                pass
+            else:
+                body_count = found['sticker_count']
+                if apparent <= body_count < separated and not found['separation_seam_pixels']:
+                    scraps = exterior_rim_fragments(rgba, shapes, max_trim)
+                    if expected == body_count or scraps.any():
+                        verified_body_count = body_count
+                    actual = ndi.label((alpha > 0) & ~scraps, STRUCTURE)[1]
+                    if scraps.any() and body_count <= actual < separated:
+                        rgba[scraps] = 0
+                        separated = actual
+                        details['detached_contour_fringe_pixels'] += int(scraps.sum())
+                        details['detached_rim_components_removed'] = int(ndi.label(scraps, STRUCTURE)[1])
+        if expected is None and (apparent > separated or check_matte):
+            expected = apparent or separated
+        if expected is not None and separated < expected:
+            firm = alpha >= 96
+            _, firm_areas = label_components(firm)
+            if len(firm_areas) - 1 == expected and firm_areas[1:].min() >= 36:
+                # The faint exterior may join two firm bodies. Keep the
+                # transition immediately adjacent to either artwork edge.
+                pale = (rgba[..., :3].min(axis=2) >= 180) & (np.ptp(rgba[..., :3], axis=2) <= 45)
+                footprint = ndi.binary_fill_holes(firm, STRUCTURE)
+                weak_join = faint & pale & ~ndi.binary_dilation(footprint, STRUCTURE)
+                if weak_join.any():
+                    candidate = rgba.copy()
+                    candidate[weak_join] = 0
+                    count = ndi.label(candidate[..., 3] > 0, STRUCTURE)[1]
+                    if count == expected:
+                        rgba, separated = candidate, count
+                        details['retry_join_pixels_removed'] = int(weak_join.sum())
+        if (expected is not None and (separated != expected or check_matte)
+                or max_trim and (white_bridge_splits or details.get('separated_rim_sets'))):
+            # A matte can reconnect otherwise separate silhouettes at near
+            # zero opacity. Retry against the verified artwork outlines.
+            seam = np.zeros(mask.shape, dtype=bool)
+            try:
+                shapes, retry, _ = find_silhouettes(rgba, grid, verified_seam=seam)
+            except ValueError:
+                pass
+            else:
+                target = retry['sticker_count']
+                verified_join = seam.any() and retry.get('separated_rim_sets') and not retry['separation_artwork_pixels']
+                if (target in (expected, verified_body_count)
+                        or grid is None and verified_join and target > separated and target >= apparent):
+                    validate_segmentation(retry)
+                    candidate = rgba.copy()
+                    candidate[seam] = 0
+                    fringe = fringe_across_verified_seam(candidate, shapes, seam) if seam.any() else seam.copy()
+                    if not retry['separation_seam_pixels'] or seam.any():
+                        alpha = candidate[..., 3]
+                        rgb = candidate[..., :3]
+                        pale = (rgb.min(axis=2) >= 180) & (np.ptp(rgb, axis=2) <= 45)
+                        # Keep the one-pixel transition next to every artwork
+                        # edge, as well as opaque contrasting pixels.
+                        outside = ~ndi.binary_dilation(shapes, STRUCTURE)
+                        fringe |= outside & (alpha > 0) & ((alpha < 170) | pale)
+                    candidate[fringe] = 0
+                    if verified_join:
+                        join_tabs = trim_white_join_tabs(candidate, seam, max_trim)
+                        candidate[join_tabs] = 0
+                        fringe |= join_tabs
+                    retry_count = ndi.label(candidate[..., 3] > 0, STRUCTURE)[1]
+                    if retry_count == target and (seam.any() or fringe.any()):
+                        if max_trim:
+                            owners, _ = label_components(candidate[..., 3] > 0)
+                            tabs = trim_pale_overhangs_at_straight_print(candidate, min(max_trim, 19))
+                            if tabs:
+                                numbers = {label: number for number, (_, _, label, _) in
+                                           enumerate(numbered_stickers(owners, grid), 1)}
+                                details['straight_edge_tab_pixels_removed'] = {numbers[label]: pixels
+                                                                              for label, pixels in tabs.items()}
+                        retry_owners, _ = label_components(shapes)
+                        numbers = {label: number for number, (_, _, label, _) in
+                                   enumerate(numbered_stickers(retry_owners, grid), 1)}
+                        groups = number_rim_groups(retry.get('separated_rim_groups', ()), numbers)
+                        if groups:
+                            strip_seams |= seam
+                            details['separated_rim_stickers'] = sorted(set(
+                                details.get('separated_rim_stickers', []) + groups))
+                            details['separated_rim_sets'] = len(details['separated_rim_stickers'])
+                            participants = sticker_subject(number for group in groups for number in group)
+                            log(f'Rim stripping: cleared remaining matte between {participants}')
+                        rgba, separated = candidate, retry_count
+                        if verified_join:
+                            details['white_join_tab_pixels_removed'] = int(join_tabs.sum())
+                        if expects is None and grid is None:
+                            expected = retry_count
+                        details['retry_join_pixels_removed'] = int(seam.sum() + fringe.sum())
+        labels, areas = label_components(rgba[..., 3] > 0)
+        possible_fragments = (len(areas) > 2 and areas[1:].min() < .08 * np.median(areas[1:]))
+        if max_trim and possible_fragments and separated > apparent:
+            # Rim removal can expose detached accents. Group them with their
+            # sticker using the same artwork test as guided segmentation.
+            visible = rgba[..., 3] > 0
+            try:
+                bodies, segmentation, _ = find_silhouettes(rgba, grid)
+            except ValueError:
+                pass
+            else:
+                target = expected if expected is not None else apparent or segmentation['sticker_count']
+                if (target < separated and segmentation['sticker_count'] == target
+                        and not segmentation['separation_seam_pixels']):
+                    bodies = ndi.binary_fill_holes(bodies, STRUCTURE) & visible
+                    owners, _ = label_components(bodies)
+                    attach_fragments(rgba, visible, owners, 'source_alpha', protected_artwork=bodies)
+                    # Include the original alpha edge of each owned piece.
+                    # A component shared by two bodies needs a verified seam.
+                    owned = owners > 0
+                    component_ids = labels[owned]
+                    low = np.full(len(areas), target + 1, dtype=np.int32)
+                    high = np.zeros(len(areas), dtype=np.int32)
+                    np.minimum.at(low, component_ids, owners[owned])
+                    np.maximum.at(high, component_ids, owners[owned])
+                    if not np.any((high > 0) & (low != high)):
+                        firm_owners = np.where(rgba[..., 3] >= 96, owners, 0)
+                        if len(np.unique(firm_owners[firm_owners > 0])) == target:
+                            tiles, bridged, bridge_pixels = connected_tiles(firm_owners)
+                        else:
+                            tiles, bridged, bridge_pixels = connected_tiles(owners)
+                        owners = high[labels]
+                        if bridged:
+                            candidate = np.where((owners > 0)[..., None], rgba, 0)
+                            source_rgba = np.asarray(image.convert('RGBA'))
+                            for box, artwork, bridge in tiles:
+                                if not bridge.any():
+                                    continue
+                                # Round the connection where the source
+                                # already supplied a white backing.
+                                reach = min(8, max_trim)
+                                grown = np.pad(artwork | bridge, reach)
+                                closed = ndi.binary_closing(grown, STRUCTURE, iterations=reach)[reach:-reach, reach:-reach]
+                                backing = np.all(source_rgba[box] == 255, axis=2)
+                                added = closed & backing & ~artwork & ~bridge & (owners[box] == 0)
+                                candidate[box][bridge | added] = 255
+                                bridge_pixels += int(added.sum())
+                            if ndi.label(candidate[..., 3] > 0, STRUCTURE)[1] == target:
+                                lost = visible & (owners == 0)
+                                if lost.any():
+                                    debris = describe_detached_debris(labels, owners, lost, grid)
+                                    details.update(debris)
+                                    details['detached_contour_fringe_pixels'] += debris['detached_debris_pixels_removed']
+                                rgba, separated = candidate, target
+                                numbered = numbered_stickers(owners, grid)
+                                bridged_stickers = [number for number, (_, _, label, _) in enumerate(numbered, 1)
+                                                    if tiles[label - 1][2].any()]
+                                details.update(bridged_fragments=bridged, bridge_pixels=bridge_pixels,
+                                               bridged_stickers=bridged_stickers)
+        if max_trim and (inspect_fragments or possible_fragments or verified_body_count is not None):
+            debris = clear_detached_debris(rgba, grid, minimum_bodies=apparent,
+                                          verified_count=verified_body_count)
+            if debris:
+                separated -= debris['detached_debris_components_removed']
+                details['detached_contour_fringe_pixels'] += debris['detached_debris_pixels_removed']
+                details.update(debris)
+        target = expected if expected is not None else apparent
+        if max_trim and separated < target:
+            removed = clear_faint_export_joins(rgba, target)
+            if removed:
+                separated = target
+                details['retry_join_pixels_removed'] = details.get('retry_join_pixels_removed', 0) + removed
+        if apparent > separated:
+            groups = ', '.join(sticker_subject(group) for group in white_bridge_stickers)
+            cuts = f' Verified rim cuts involved {groups}.' if groups else ''
+            raise StageValidationError(f'Sticker boundaries: {apparent} apparent designs in {separated} '
+                                       f'connected shapes.{cuts} Inspect the unresolved joins or supply --anchors.')
+        require_sticker_count('Rim stripping', separated, expected, joined_stickers=sorted(
+            set(white_bridge_stickers + details.get('separated_rim_stickers', []))))
+        if max_trim and details.get('shared_white_rim_pixels'):
+            trim_shared_rim_strands(rgba)
+        if max_trim:
+            tabs = trim_pale_overhangs_at_straight_print(rgba, min(max_trim, 19), local_only=True)
+            if tabs:
+                details['pale_panel_overhang_pixels_removed'] = sum(tabs.values())
+        if details.get('apparent_sticker_count', 0) <= separated:
+            details.pop('apparent_sticker_count', None)
+        details.update(sticker_count=separated, separated_components=separated)
+        if white_bridge_splits:
+            details['white_bridge_splits'] = details.get('white_bridge_splits', 0) + white_bridge_splits
+            details['white_bridge_stickers'] = white_bridge_stickers
+            details['separated_rim_stickers'] = sorted(set(white_bridge_stickers + details.get('separated_rim_stickers', [])))
+            details['separated_rim_sets'] = len(details['separated_rim_stickers'])
+        confirmed_cuts = strip_seams | white_bridge
+        if confirmed_cuts.any():
+            tabs = trim_white_join_tabs(rgba, confirmed_cuts, max_trim)
+            if tabs.any() and ndi.label((rgba[..., 3] > 0) & ~tabs, STRUCTURE)[1] == separated:
+                rgba[tabs] = 0
+                details['white_join_tab_pixels_removed'] = details.get('white_join_tab_pixels_removed', 0) + int(tabs.sum())
+            finished_owners, _ = label_components(rgba[..., 3] > 0)
+            groups = numbered_seam_groups(finished_owners, confirmed_cuts, max(6, max_trim), grid)
+            if groups:
+                details['separated_rim_stickers'] = groups
+                details['separated_rim_sets'] = len(groups)
+            if white_bridge.any():
+                groups = numbered_seam_groups(finished_owners, white_bridge, max(6, max_trim), grid)
+                if groups:
+                    details['white_bridge_stickers'] = groups
+            # A cut can expose enough of a sticker's outline to measure
+            # a collar the first pass could not verify.
+            affected = {number for group in details.get('separated_rim_stickers', ()) for number in group}
+            numbers = details.get('sticker_numbers', {})
+            missed = {numbers[label] for label in details.get('stickers_without_verified_rim', ()) if label in numbers}
+            for number, (_, _, label, box) in enumerate(numbered_stickers(finished_owners, grid), 1):
+                if number not in affected & missed:
+                    continue
+                tile = rgba[box]
+                member = finished_owners[box] == label
+                rim, actions = strip_owner_rims(tile, member.astype(np.int32), max_trim, detect_tinted=True)
+                if not actions:
+                    rim = member & ~strip_asymmetric_cream_rim(tile, member, max_trim)
+                if rim.any():
+                    tile[rim] = 0
+                    details.setdefault('rims_removed_after_separation', {})[number] = int(rim.sum())
+            cleared = details.get('rims_removed_after_separation', {})
+            if cleared:
+                log(f'Strip: removed remaining rim on {sticker_subject(cleared)} after separation')
+            unresolved = (affected & missed) - cleared.keys()
+            if unresolved:
+                log(f'Strip: no verified rim on {sticker_subject(unresolved)}')
+        if max_trim:
+            rim_matte = clear_attached_rim_matte(rgba, max_trim, grid, separated)
+            if rim_matte:
+                details['attached_rim_matte_pixels_by_sticker'] = rim_matte
+                log(f'Strip: cleared old rim matte on {sticker_subject(rim_matte)}')
+        if max_trim >= 5:
+            traces = attached_rim_traces(rgba, max_trim)
+            if traces.any():
+                rgba[traces] = 0
+                remaining = attached_rim_traces(rgba, max_trim)
+                if remaining.any():
+                    rgba[remaining] = 0
+                    traces |= remaining
+                    remaining = attached_rim_traces(rgba, max_trim)
+                    if remaining.any():
+                        owners, _ = label_components(rgba[..., 3] > 0)
+                        affected_labels = np.unique(owners[remaining])
+                        affected = sticker_subject(number for number, (_, _, label, _) in
+                                                   enumerate(numbered_stickers(owners, grid), 1)
+                                                   if label in affected_labels)
+                        raise StageValidationError(f'Rim stripping: attached rim traces remain on {affected}. '
+                                                   'Check the artwork edges before adding rims.')
+                details['attached_rim_trace_pixels_removed'] = int(traces.sum())
         return Image.fromarray(rgba), details
     if step in ('border', 'add-rims'):
         if not mask.any() or mask.all():
             background_flag = '--strip-background' if step == 'border' else '--make-transparent'
             raise ValueError(f'--{step} needs visible artwork on transparency. Run {background_flag} first.')
         artwork = mask
-        if border_strategy == 'radiate' and max_trim:
+        trims = {}
+        if border_strategy == 'radiate' and max_trim and not artwork_verified:
             stripped, trims = run_stage(image, 'strip-rims', border, gap, max_trim, grid, log)
             if any(trims.get(key) for key in (
-                    'removed_white_borders', 'shared_white_rim_pixels', 'source_opacity_fringe_pixels',
+                    'removed_white_borders', 'shared_white_rim_pixels', 'separated_rim_sets', 'source_opacity_fringe_pixels',
                     'sampled_paper_rim_trims', 'recovered_panel_rim_pixels', 'layered_perimeter_pixels',
-                    'detached_contour_fringe_pixels', 'removed_detached_rings')):
+                    'detached_contour_fringe_pixels', 'attached_rim_trace_pixels_removed',
+                    'attached_rim_matte_pixels_by_sticker', 'removed_detached_rings', 'residual_rim_pixels_removed')):
                 artwork = np.asarray(stripped)[..., 3] > 0
         owners, areas = label_components(artwork)
         count = len(areas) - 1
         require_sticker_count(f'Input to --{step}', count, expects)
         selected = artwork
-        other = np.zeros_like(mask)
+        pieces = None
+        source_numbers = None
         if rim_sticker is not None:
             stickers = numbered_stickers(owners, grid)
-            if not 1 <= rim_sticker <= len(stickers):
-                raise ReviewRequired(f'Sticker {rim_sticker} was requested, but only {len(stickers)} '
-                                     'separate stickers were found.')
-            label = stickers[rim_sticker - 1][2]
-            selected = owners == label
+            if sticker_points is not None:
+                by_label = {sticker[2]: sticker for sticker in stickers}
+                placed_labels = [int(owners[y, x]) for x, y in sticker_points]
+                if set(placed_labels) != by_label.keys() or len(placed_labels) != len(stickers):
+                    affected = sticker_subject(number for number, label in enumerate(placed_labels, 1)
+                                               if not label or placed_labels.count(label) > 1)
+                    raise ReviewRequired(f'Could not match the layout to the original numbering for {affected or "the sheet"}.')
+                stickers = [by_label[label] for label in placed_labels]
+            numbers = resolve_sticker_numbers(rim_sticker, len(stickers))
+            selected_stickers = [stickers[number - 1] for number in numbers]
+            labels = [label for _, _, label, _ in selected_stickers]
+            pieces = [(box, owners[box] == label, None) for _, _, label, box in selected_stickers]
+            source_numbers = dict(enumerate(numbers, 1))
+            selected = np.isin(owners, labels)
+            nearby_owners = owners
             if np.any(mask & ~artwork):
-                _, nearest = ndi.distance_transform_edt(~artwork, return_indices=True)
-                other = mask & (owners[tuple(nearest)] != label)
-            else:
-                other = mask & ~selected
+                nearest = ndi.distance_transform_edt(~artwork, return_distances=False, return_indices=True)
+                nearby_owners = owners[tuple(nearest)]
+            other = mask & ~np.isin(nearby_owners, labels)
         log(f'Border: {border_strategy}, {border}px white rim from the selected outline')
         rendered, details = arrange(rgba, selected, border=border, gap=gap, contour_scale=NEW_RIM_SMOOTHING,
                                     keep_layout=True, allow_close_rims=True, cap_rim=border_strategy == 'radiate',
-                                    smooth_rim=step == 'add-rims')
+                                    smooth_rim=step == 'add-rims', source_sticker_numbers=source_numbers,
+                                    pieces=pieces, grid=grid)
         if rim_sticker is not None:
             rimmed = rendered[..., 3] > 0
-            if border and np.any(rimmed & ndi.maximum_filter(other, size=2 * gap + 1, mode='constant')):
-                details.update(spacing_verified=False, minimum_transparent_gap_px=None)
-            # Old material on the selected sticker is discarded. The adjacent
-            # artwork and any surviving material owned by its rim take priority.
+            close = other & ndi.maximum_filter(rimmed, size=2 * gap + 1, mode='constant')
+            if border and close.any():
+                neighbor_labels = np.unique(nearby_owners[close])
+                neighbors = {number for number, (_, _, label, _) in enumerate(stickers, 1)
+                             if label in neighbor_labels}
+                # Attribute clearance problems only to selected rims near the unselected material.
+                for number, (_, _, label, box) in zip(numbers, selected_stickers):
+                    near = tuple(slice(max(0, axis.start - border - gap), axis.stop + border + gap)
+                                 for axis in box)
+                    body = owners[near] == label
+                    if (close[near] & ndi.maximum_filter(body, size=2 * (border + gap) + 1)).any():
+                        neighbors.add(number)
+                details.update(spacing_verified=False, minimum_transparent_gap_px=None,
+                               close_rim_stickers=sorted(neighbors | set(details['close_rim_stickers'])))
+            # Unselected artwork and its old rim material take priority.
             rendered[other] = rgba[other]
-            details['rimmed_sticker'] = rim_sticker
+            if len(numbers) == 1:
+                details['rimmed_sticker'] = numbers[0]
+            else:
+                details['rimmed_stickers'] = numbers
+        details.update((key, value) for key, value in trims.items() if key.startswith('detached_debris_'))
         details.update(stage=step, border_px=border, border_strategy=border_strategy, sticker_count=count,
                        separated_components=ndi.label(rendered[..., 3] > 0, STRUCTURE)[1],
                        cleared_exterior_pixels=int(np.count_nonzero(mask & (rendered[..., 3] == 0))))
         if not details['spacing_verified']:
-            details['review_note'] = f'New rims touch, overlap, or leave less than {gap}px of transparent clearance.'
+            subject = sticker_subject(details['close_rim_stickers'])
+            suffix = f' on {subject}' if subject else ''
+            details['review_note'] = f'New rims{suffix} touch, overlap, or leave less than {gap}px of transparent clearance.'
         else:
             require_sticker_count(f'Output of --{step}', details['separated_components'], count)
+        if details['rough_rim_stickers']:
+            subject = sticker_subject(details['rough_rim_stickers'])
+            note = f'Check the rim contour on {subject}.'
+            details['review_note'] = ' '.join(filter(None, (details.get('review_note'), note)))
         return Image.fromarray(rendered), details
     if step == 'layout':
         if mask.all() or not mask.any():
             raise ValueError('--layout needs visible artwork on transparency. Run --make-transparent first.')
         labels, areas = label_components(mask)
         count = len(areas) - 1
-        if (mask & (rgba[..., 3] < 96)).any():
-            firm_areas = np.bincount(labels[rgba[..., 3] >= 96], minlength=len(areas))
-            _, opaque_areas = label_components(rgba[..., 3] >= 96)
-            firm_count = np.count_nonzero(opaque_areas[1:] >= 36)
-            if (firm_areas[1:] == 0).any() or firm_count != np.count_nonzero(areas[1:] >= 36):
-                # A faint matte may link real stickers or look like detached
-                # ones. Move only the verified silhouettes.
-                verified, segmentation, _ = find_silhouettes(rgba, grid)
-                validate_segmentation(segmentation, expects)
-                if np.any(mask & ~verified & (rgba[..., 3] >= 192)):
+        rim_matte = {}
+        if max_trim and alpha_topology_differs(rgba[..., 3], labels, areas):
+            rim_matte = clear_attached_rim_matte(rgba, max_trim, grid, count)
+            if rim_matte:
+                mask = rgba[..., 3] > 0
+                labels, areas = label_components(mask)
+                count = len(areas) - 1
+        if alpha_topology_differs(rgba[..., 3], labels, areas):
+            # Move only verified silhouettes when faint matte changes
+            # connectivity. Strong pixels still need a rim or artwork owner.
+            verified, segmentation, _ = find_silhouettes(rgba, grid)
+            validate_segmentation(segmentation, expects)
+            if np.any(mask & ~verified & (rgba[..., 3] >= 192)):
+                # A low-opacity join inside one verified sticker can hold a
+                # substantial printed accent, such as a pie-chart slice.
+                # Preserve the visible outline if every body maps to exactly
+                # one separate alpha component and vice versa.
+                verified_labels, verified_areas = label_components(verified & mask)
+                matches = [np.unique(labels[box][verified_labels[box] == number])
+                           for number, box in enumerate(ndi.find_objects(verified_labels), 1)]
+                if (segmentation['sticker_count'] != count or len(verified_areas) - 1 != count
+                        or any(len(owners) != 1 for owners in matches)
+                        or len({int(owners[0]) for owners in matches}) != count):
                     raise StageValidationError('Layout could not separate the faint background from solid pixels. '
                                                'Review the output of --strip before laying out the sheet.')
+            else:
                 mask = verified & mask
                 count = segmentation['sticker_count']
         require_sticker_count('Input to --layout', count, expects)
         rendered, details = arrange(rgba, mask, border=border, gap=gap, contour_scale=NEW_RIM_SMOOTHING,
-                                    artwork_only=True, preserve_composition=True)
+                                    artwork_only=True, preserve_composition=True, grid=grid,
+                                    track_stickers=rim_sticker is not None)
         details.update(stage=step, sticker_count=count,
                        separated_components=ndi.label(rendered[..., 3] > 0, STRUCTURE)[1])
+        if rim_matte:
+            details['attached_rim_matte_pixels_by_sticker'] = rim_matte
         require_sticker_count('Output of --layout', details['separated_components'], count)
         return Image.fromarray(rendered), details
     if step == 'polish':
-        from border_polish import polish_sheet
-
-        polished, details = polish_sheet(rgba, border, gap, max_trim)
-        log(f"Polished {details['polished_pixels']:,} outer border pixels")
-        return Image.fromarray(polished), details
+        return run_polish_stage(rgba, border, gap, max_trim, log, grid)
     if step == 'background':
         log('Background: identifying transparency/checkerboard/solid background')
         if (rgba[..., 3] < 96).mean() > .035:
@@ -1815,9 +2468,26 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
         raise ValueError('No visible artwork remains. Check the background removal output.')
     if step == 'cleanup':
         pixels, ghosts = remove_edge_residue(rgba)
+        traces = attached_rim_traces(rgba, max_trim)
+        rgba[traces] = 0
+        debris = clear_detached_debris(rgba, grid)
+        rim_matte = clear_attached_rim_matte(rgba, max_trim, grid) if max_trim else {}
+        if rim_matte:
+            debris['attached_rim_matte_pixels_by_sticker'] = rim_matte
+        if max_trim and np.any((rgba[..., 3] > 0) & (rgba[..., 3] < 32)):
+            try:
+                _, segmentation, _ = find_silhouettes(rgba, grid)
+            except ValueError:
+                pass
+            else:
+                if not segmentation['separation_seam_pixels']:
+                    export_pixels = clear_faint_export_joins(rgba, segmentation['sticker_count'])
+                    if export_pixels:
+                        debris['export_matte_pixels_removed'] = export_pixels
         log(f'Removed {pixels:,} pixels of pale residue and {ghosts:,} pixels of detached contour fringe')
         return Image.fromarray(rgba), {'stage': 'cleanup', 'white_fringe_pixels_removed': pixels,
-                                       'detached_contour_fringe_pixels': ghosts}
+                                       'detached_contour_fringe_pixels': ghosts + debris.get('detached_debris_pixels_removed', 0),
+                                       'attached_rim_trace_pixels_removed': int(traces.sum()), **debris}
     if step == 'strip-detected-rims':
         log(f'Strip: removing old perimeter material (maximum {max_trim}px)')
         if max_trim == 0:
@@ -1825,11 +2495,41 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
                                            'removed_white_borders': [], 'removed_detached_rings': 0}
         cream_patch = np.zeros_like(rgba)
         shared_rims, artwork = shared_white_rims(rgba, max_trim, cream_patch=cream_patch)
+        keyline_artwork = np.zeros_like(mask)
+        if shared_rims.any():
+            # The shared rim may itself hide a closed keyline. Prefer the
+            # printed contour of each verified body before clearing the join.
+            try:
+                original_core, original_details, _ = find_silhouettes(rgba, grid)
+            except ValueError:
+                pass
+            else:
+                if not original_details.get('separation_artwork_pixels'):
+                    bodies, _ = label_components(original_core)
+                    for label, box in enumerate(ndi.find_objects(bodies), 1):
+                        member = bodies[box] == label
+                        if not (artwork[box] & member).any():
+                            continue
+                        inner = strip_to_printed_keyline(rgba[box][..., :3], member, max_trim, require_dark=True)
+                        if inner is member:
+                            continue
+                        shared_rims[box][member] = ~inner[member]
+                        artwork[box][member] = inner[member]
+                        keyline_artwork[box] |= inner
+                        cream_patch[box][member] = 0
         rgba[shared_rims] = 0
         repaired = cream_patch[..., 3] > 0
         rgba[repaired] = cream_patch[repaired]
+        verified_seam = np.zeros_like(mask)
+        joined_sets = 0
+        rim_groups = []
+        seam_fringe_pixels = 0
+        rim_only_pixels = 0
+        separation_artwork_pixels = 0
+        apparent_count = 0
         try:
-            silhouette, segmentation, _ = find_silhouettes(rgba, grid, protected_artwork=artwork)
+            silhouette, segmentation, _ = find_silhouettes(
+                rgba, grid, protected_artwork=artwork, verified_seam=verified_seam)
         except ValueError:
             # A single large sticker may fill the canvas and still have
             # enough of its exterior visible for stripping.
@@ -1838,9 +2538,26 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
         else:
             validate_segmentation(segmentation)
             detect_tinted = segmentation['background'] == 'source_alpha'
+            joined_sets = segmentation.get('separated_rim_sets', 0)
+            rim_groups = segmentation.get('separated_rim_groups', [])
+            apparent_count = max(segmentation['sticker_count'], segmentation.get('apparent_sticker_count', 0))
+            rim_only_pixels = segmentation.get('separation_rim_only_pixels', 0)
+            separation_artwork_pixels = segmentation.get('separation_artwork_pixels', 0)
+            if verified_seam.any():
+                if join_seams is not None:
+                    join_seams |= verified_seam
+                rgba[verified_seam] = 0
+                seam_fringe = fringe_across_verified_seam(rgba, silhouette, verified_seam)
+                seam_fringe_pixels = int(seam_fringe.sum())
+                rgba[seam_fringe] = 0
         owners, _ = label_components(silhouette)
+        numbering_grid = grid if grid and sum(grid) == owners.max() else None
+        sticker_numbers = {label: number for number, (_, _, label, _) in
+                           enumerate(numbered_stickers(owners, numbering_grid), 1)}
+        keyline_stickers = [int(label) for label in np.unique(owners[keyline_artwork]) if label]
+        shared_stickers = [int(label) for label in np.unique(owners[artwork & ~keyline_artwork]) if label]
         rims, replaced = strip_owner_rims(rgba, owners, max_trim, detect_tinted=detect_tinted,
-                                          protected_artwork=artwork)
+                                          protected_artwork=artwork, verified_seam=verified_seam)
         trimmed_labels = [item['source_label'] for item in replaced]
         has_rim = np.isin(owners, trimmed_labels)
         # A weak-alpha pixel outside the owner mask may be on a nearby bare
@@ -1878,12 +2595,12 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
             rgba[residue] = 0
             residue_pixels = int(residue.sum())
             log(f'Strip: removed {residue_pixels:,} pixels of leftover rim fringe')
-        review = cleanup_review({'replaced_white_borders': replaced})
+        review = cleanup_review({'replaced_white_borders': replaced, 'sticker_numbers': sticker_numbers})
         shared_owners = np.unique(owners[artwork])
         untrimmed = [index for index in range(1, owners.max() + 1)
                      if index not in trimmed_labels and index not in shared_owners]
-        if untrimmed:
-            log(f'Strip: no verified rim on {len(untrimmed)} sticker(s)')
+        if untrimmed and join_seams is None:
+            log(f'Strip: no verified rim on {sticker_subject(sticker_numbers[label] for label in untrimmed)}')
         ghosts = detached_contour_fringe(rgba, max_trim)
         rgba[ghosts] = 0
         # Shared-rim detection protects the artwork-facing region, which can
@@ -1896,7 +2613,16 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
             log(f'Strip: removed {layered:,} layered rim pixels and corrected {matted:,} matted edge pixels')
         return Image.fromarray(rgba), {'stage': 'strip', 'removed_detached_rings': removed_rings,
                                        'removed_white_borders': replaced, 'max_trim_px': max_trim,
+                                       'sticker_numbers': sticker_numbers, 'shared_rim_stickers': shared_stickers,
+                                       'keyline_rim_stickers': keyline_stickers,
                                        'shared_white_rim_pixels': int(shared_rims.sum()),
+                                       'separated_rim_sets': joined_sets,
+                                       'separated_rim_stickers': number_rim_groups(rim_groups, sticker_numbers),
+                                       'apparent_sticker_count': apparent_count,
+                                       'separation_seam_pixels': int(verified_seam.sum()),
+                                       'separation_rim_only_pixels': min(rim_only_pixels, int(verified_seam.sum())),
+                                       'separation_artwork_pixels': separation_artwork_pixels,
+                                       'separation_fringe_pixels': seam_fringe_pixels,
                                        'removed_rim_fringe_pixels': residue_pixels,
                                        'thin_pale_edge_pixels': int(thin_rim.sum()),
                                        'detached_contour_fringe_pixels': int(ghosts.sum()),
@@ -1904,22 +2630,64 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
                                        'dematted_edge_pixels': matted,
                                        'stickers_without_verified_rim': untrimmed, 'review_note': review}
     if step == 'separate':
+        if not mask.any() or mask.all():
+            raise ReviewRequired('--split needs visible stickers on transparency. Run --make-transparent first.')
         log(f'Separate: targeting {gap}px transparent gaps (minimum 3px)')
-        labels, areas = label_components(mask)
         if grid:
             owners = _grid_owners(rgba, mask, grid)
         else:
-            owners = labels.astype(np.int16)
+            labels, areas = label_components(mask)
             if len(areas) <= 2:
-                raise ValueError('Only one connected region detected; cannot infer touching sticker boundaries. Retry with --grid.')
-        _, idx = ndi.distance_transform_edt(owners == 0, return_indices=True)
+                raise ReviewRequired('Only one connected region detected. Supply --grid to guide the split.')
+            owners = np.zeros_like(labels)
+            for number, (_, _, label, box) in enumerate(numbered_stickers(labels), 1):
+                owners[box][labels[box] == label] = number
+        radius = max(2, (gap + 1) // 2)
+        size = 2 * radius + 1
+        idx = ndi.distance_transform_edt(owners == 0, return_distances=False, return_indices=True)
         nearest = owners[tuple(idx)]
-        radius = max(2, (gap + 1)//2)
-        low = ndi.minimum_filter(nearest, size=2*radius+1, mode='nearest')
-        high = ndi.maximum_filter(nearest, size=2*radius+1, mode='nearest')
-        cut = (low != high) & mask
+        if between is None:
+            low = ndi.minimum_filter(nearest, size=size, mode='nearest')
+            high = ndi.maximum_filter(nearest, size=size, mode='nearest')
+            cut = (low != high) & mask
+        else:
+            first, second = between
+            target = sticker_subject(between)
+            if not (owners == first).any() or not (owners == second).any():
+                raise ReviewRequired(f'Could not find both outlines for {target} using the supplied grid.')
+            cut = (np.isin(owners, between)
+                   & ndi.maximum_filter(nearest == first, size=size)
+                   & ndi.maximum_filter(nearest == second, size=size))
+
+        rgb = rgba[..., :3]
+        white_rim = (rgb.min(axis=2) >= 210) & (np.ptp(rgb, axis=2) <= 30)
+        artwork = cut & (rgba[..., 3] >= 96) & ~white_rim
+        artwork_count = int(artwork.sum())
+        details = {'stage': 'separate', 'cut_pixels': int(cut.sum()), 'target_gap_px': gap,
+                   'separation_artwork_pixels': artwork_count}
+        if artwork_count:
+            affected = set(between or ())
+            if between is None:
+                affected.update(np.unique(low[artwork]))
+                affected.update(np.unique(high[artwork]))
+                affected.update(np.unique(owners[artwork]))
+            subject = sticker_subject(affected)
+            if not allow_artwork_cut:
+                raise ReviewRequired(f'Split would cut {artwork_count:,} artwork pixels near {subject}. '
+                                     'Pass --force to permit it.')
+            details['review_note'] = f'Split cut {artwork_count:,} artwork pixels near {subject}.'
+        kept = mask & ~cut
+        if between is not None:
+            surviving = [kept & (owners == number) for number in between]
+            if not all(body.any() for body in surviving):
+                raise ReviewRequired(f'The cut would erase the artwork of one of {target}.')
+            if np.any(ndi.binary_dilation(surviving[0], STRUCTURE, iterations=gap) & surviving[1]):
+                raise ReviewRequired(f'Could not open a {gap}px transparent gap between {target}.')
+            connected, _ = label_components(kept)
+            if np.intersect1d(connected[surviving[0]], connected[surviving[1]]).size:
+                raise ReviewRequired(f'{target.capitalize()} remain joined through another outline.')
         rgba[cut] = 0
-        return Image.fromarray(rgba), {'stage':'separate','cut_pixels':int(cut.sum()),'target_gap_px':gap}
+        return Image.fromarray(rgba), details
     raise ValueError('Unknown stage: '+step)
 
 
@@ -2235,22 +3003,26 @@ def cleanup_review(details, minimum_pixels=150):
         changes.append(f'Artwork may have changed near an edge or join ({affected:,} pixels flagged)')
     inferred_gap = details.get('separation_inferred_gap') or (
         details.get('separation_seam_pixels', 0) and details.get('background') != 'source_alpha')
-    if inferred_gap:
+    if inferred_gap and not details.get('white_bridge_splits'):
         changes.append('Cleanup split stickers where it could not confirm a gap')
-    elif seam and not pale_join:
+    elif seam and not pale_join and not details.get('white_bridge_splits'):
         changes.append('Cleanup separated touching or overlapping stickers')
     if seam or inferred_gap or pale_join:
         changes.append('Check the sticker count and artwork on both sides of the cut')
     bridge = details.get('bridge_pixels', 0)
     if bridge >= minimum_pixels:
-        changes.append(f'Cleanup added white bridges to detached pieces ({bridge:,} pixels)')
+        subject = sticker_subject(details.get('bridged_stickers', ()))
+        where = f' on {subject}' if subject else ''
+        changes.append(f'Cleanup added white bridges to detached print{where} ({bridge:,} pixels)')
     if details.get('reconstructed_pale_contours'):
         changes.append('Cleanup reconstructed some pale edges')
     if any(rim.get('baked_paper_pixels') for rim in details.get('replaced_white_borders', [])):
         changes.append('Cleanup trimmed an inferred cream halo near the artwork')
-    tinted = sum(bool(rim.get('tinted_rim_pixels')) for rim in details.get('replaced_white_borders', []))
+    tinted = [rim['source_label'] for rim in details.get('replaced_white_borders', []) if rim.get('tinted_rim_pixels')]
     if tinted:
-        changes.append(f'Cleanup converted suspected non-white die-cut borders on {tinted} sticker(s). Visually check the ribbon and artwork edges')
+        numbers = details.get('sticker_numbers', {})
+        subject = sticker_subject(numbers.get(label, label) for label in tinted)
+        changes.append(f'Cleanup converted suspected non-white die-cut borders on {subject}. Visually check the ribbon and artwork edges')
     if changes:
         return '. '.join(changes) + '. Inspect the result before printing.'
     return None
@@ -2265,39 +3037,373 @@ def cleanup_stamp(image, border, gap, max_trim, grid, anchors, review=None, *, v
     return digest.hexdigest()
 
 
-def run_planned_cleanup(image, border, gap, max_trim, grid, log, expects):
+def exterior_rim_fragments(rgba, shapes, width):
+    """Identify detached matte, traces and chips outside verified artwork."""
+    alpha = rgba[..., 3]
+    labels, _ = label_components(alpha > 0)
+    footprint = ndi.binary_fill_holes(shapes, STRUCTURE)
+    distance = ndi.distance_transform_edt(~footprint)
+    removed = np.zeros(alpha.shape, dtype=bool)
+    for label, box in enumerate(ndi.find_objects(labels), 1):
+        part = labels[box] == label
+        reach = distance[box][part]
+        if reach.min() == 0:
+            continue
+        pixels = rgba[box][part]
+        rgb = pixels[:, :3]
+        opacity = pixels[:, 3]
+        low = rgb.min(axis=1)
+        chroma = np.ptp(rgb, axis=1)
+        matte = opacity.max() <= 12 and reach.min() <= width
+        pale = (low >= 170) & (chroma <= 45)
+        trace = (reach.min() <= width and min(part.shape) <= 16
+                 and pale.mean() >= .50 and np.mean(opacity < 96) >= .60
+                 and np.all((opacity < 96) | pale))
+        chip = (len(pixels) <= 24 and reach.max() <= width
+                and np.percentile(chroma, 90) <= 30
+                and np.median(low) >= 170)
+        if matte or trace or chip:
+            removed[box] |= part
+    return removed
+
+
+def clear_faint_export_joins(rgba, count):
+    """Clear faint links after stronger alpha confirms independent bodies."""
+    alpha = rgba[..., 3]
+    visible = alpha > 0
+    # Export matte can carry saturated RGB. Preserve the one-pixel
+    # antialiasing fringe wherever it leaves the bodies separate.
+    for cutoff in (16, 32):
+        firm = alpha >= cutoff
+        labels, areas = label_components(firm)
+        bodies = areas >= 36
+        bodies[0] = False
+        if bodies.sum() != count:
+            continue
+        body = bodies[labels]
+        # Protect independent stronger pixels. Leave their classification
+        # to the detached-debris pass.
+        if (firm & ~body).any():
+            continue
+        visible_labels, _ = label_components(visible)
+        if len(np.unique(visible_labels[body])) == count:
+            return 0
+        footprint = ndi.binary_fill_holes(body, STRUCTURE)
+        clean = visible & ndi.binary_dilation(footprint, STRUCTURE)
+        if ndi.label(clean, STRUCTURE)[1] != count:
+            clean = visible & footprint
+        if ndi.label(clean, STRUCTURE)[1] != count:
+            continue
+        removed = visible & ~clean
+        rgba[removed] = 0
+        return int(removed.sum())
+    return 0
+
+
+def alpha_topology_differs(alpha, labels, areas):
+    if not np.any((alpha > 0) & (alpha < 96)):
+        return False
+    firm = alpha >= 96
+    firm_areas = np.bincount(labels[firm], minlength=len(areas))
+    _, opaque_areas = label_components(firm)
+    return ((firm_areas[1:] == 0).any()
+            or np.count_nonzero(opaque_areas[1:] >= 36) != np.count_nonzero(areas[1:] >= 36))
+
+
+def clear_attached_rim_matte(rgba, width, grid=None, expected=None):
+    """Remove old contour traces joined to artwork by translucent matte."""
+    from silhouette import find_silhouettes
+
+    alpha = rgba[..., 3]
+    visible = alpha > 0
+    labels, areas = label_components(visible)
+    if not alpha_topology_differs(alpha, labels, areas):
+        return {}
+    try:
+        shapes, details, _ = find_silhouettes(rgba, grid)
+    except ValueError:
+        return {}
+    count = details['sticker_count']
+    if details['separation_seam_pixels'] or count != (expected if expected is not None else len(areas) - 1):
+        return {}
+
+    distance, nearest = ndi.distance_transform_edt(~shapes, return_indices=True)
+    outside, _ = label_components(visible & ~shapes)
+    remove = np.zeros_like(visible)
+    for label, box in enumerate(ndi.find_objects(outside), 1):
+        part = outside[box] == label
+        reach = distance[box][part]
+        if reach.min() > 1.5 or reach.max() > width:
+            continue
+        pixels = rgba[box][part]
+        pale = (pixels[:, :3].min(axis=1) >= 170) & (np.ptp(pixels[:, :3], axis=1) <= 65)
+        opacity = pixels[:, 3]
+        firm = part & (alpha[box] >= 96)
+        if not firm.any():
+            # Leave ordinary antialiasing alone. A trace extends beyond it
+            # and is mostly pale, almost invisible residue.
+            if pale.mean() >= .5 and (opacity <= 12).mean() >= .70 and reach.max() >= 5:
+                remove[box] |= part
+            continue
+        if distance[box][firm].min() < 2:
+            continue
+        # A rim spine can be faint, or remain almost entirely opaque.
+        # Keep stronger pieces that have a substantial interior.
+        faint_trace = (pale.mean() >= .60 and (opacity < 96).mean() >= .65
+                       and not ndi.binary_erosion(firm, STRUCTURE).any())
+        bright_trace = (pale.mean() >= .95 and max(part.shape) >= 3 * width
+                        and not ndi.binary_erosion(np.pad(firm, 2), STRUCTURE, iterations=2).any())
+        if faint_trace or bright_trace:
+            remove[box] |= part
+
+    if not remove.any() or ndi.label(visible & ~remove, STRUCTURE)[1] != count:
+        return {}
+    owners, _ = label_components(shapes)
+    changed = np.bincount(owners[tuple(nearest[:, remove])], minlength=count + 1)
+    rgba[remove] = 0
+    return {number: int(changed[label]) for number, (_, _, label, _) in
+            enumerate(numbered_stickers(owners, grid), 1) if changed[label]}
+
+
+def clear_detached_debris(rgba, grid=None, *, minimum_bodies=0, verified_count=None):
+    '''Discard detached pixels with neither a sticker outline nor artwork ownership.'''
+    from silhouette import attach_fragments, find_silhouettes
+
+    alpha = rgba[..., 3]
+    visible = alpha > 0
+    labels, areas = label_components(visible)
+    if len(areas) < 3:
+        return {}
+    try:
+        shapes, details, _ = find_silhouettes(rgba, grid)
+    except ValueError:
+        return {}
+    count = details['sticker_count']
+    if count < minimum_bodies or details['separation_artwork_pixels']:
+        return {}
+    # Several stickers can still share a rim during --cleanup. A component
+    # belongs to artwork as soon as it contains any verified silhouette.
+    owners, _ = label_components(shapes)
+    body_labels = np.unique(labels[shapes])
+    if len(body_labels) == len(areas) - 1:
+        return {}
+    if count == verified_count:
+        # The bodies have already been confirmed and eligible accents had
+        # a chance to reconnect. Clear everything detached outside them.
+        retained = ndi.binary_fill_holes(shapes, STRUCTURE)
+    else:
+        attach_fragments(rgba, visible, owners, 'source_alpha', protected_artwork=shapes)
+        retained = owners > 0
+    retain = np.unique(labels[retained])
+    unowned = visible & ~np.isin(labels, retain)
+    if not unowned.any():
+        return {}
+    body_owners = np.where(shapes, owners, 0)
+    details = describe_detached_debris(labels, body_owners, unowned, grid)
+    rgba[unowned] = 0
+    return details
+
+
+def describe_detached_debris(labels, owners, removed, grid):
+    numbers = {label: number for number, (_, _, label, _) in enumerate(numbered_stickers(owners, grid), 1)}
+    distance, nearest = ndi.distance_transform_edt(owners == 0, return_indices=True)
+    near = removed & (distance <= 24)
+    stickers = sorted({numbers[label] for label in np.unique(owners[tuple(nearest[:, near])])})
+    return {'detached_debris_components_removed': len(np.unique(labels[removed])),
+            'detached_debris_pixels_removed': int(removed.sum()),
+            'detached_debris_near_stickers': stickers}
+
+
+def trim_white_join_tabs(rgba, seam, width):
+    """Remove narrow white stubs beside an already verified separation."""
+    width = min(width, 24)
+    removed = np.zeros(seam.shape, dtype=bool)
+    if not width or not seam.any():
+        return removed
+    reach = width * 2
+    cuts, _ = label_components(seam)
+    radius = max(3, width // 2)
+    y, x = np.ogrid[-radius:radius + 1, -radius:radius + 1]
+    disk = x * x + y * y <= radius * radius
+    for index, (y, x) in enumerate(ndi.find_objects(cuts), 1):
+        box = np.s_[max(0, y.start - reach):y.stop + reach, max(0, x.start - reach):x.stop + reach]
+        tile = rgba[box]
+        visible = tile[..., 3] > 0
+        near = ndi.distance_transform_edt(cuts[box] != index) <= width
+        rgb = tile[..., :3]
+        white = (rgb.min(axis=2) >= 233) & (np.ptp(rgb, axis=2) <= 14)
+        opened = ndi.binary_opening(np.pad(visible, radius, mode='edge'), disk)[radius:-radius, radius:-radius]
+        tabs, _ = label_components(visible & ~opened & near)
+        for label, region in enumerate(ndi.find_objects(tabs), 1):
+            member = tabs[region] == label
+            if white[region][member].all():
+                removed[box][region] |= member
+    return removed
+
+
+def trim_shared_rim_strands(rgba):
+    """Clear narrow rim strands left attached by faint pixels after a shared cut."""
+    alpha = rgba[..., 3]
+    labels, _ = label_components(alpha > 0)
+    y, x = np.ogrid[-2:3, -2:3]
+    disk = x * x + y * y <= 4
+    for index, box in enumerate(ndi.find_objects(labels), 1):
+        member = labels[box] == index
+        if min(member.shape) < 55:
+            continue
+        tile = rgba[box]
+        opened = ndi.binary_opening(np.pad(member, 2), disk)[2:-2, 2:-2]
+        branches, _ = label_components(member & ~opened)
+        cut = np.zeros_like(member)
+        for branch, region in enumerate(ndi.find_objects(branches), 1):
+            short, length = sorted(axis.stop - axis.start for axis in region)
+            if short > 3 or length < 30:
+                continue
+            extra = branches[region] == branch
+            pixels = tile[region][extra]
+            pale = (pixels[:, :3].min(axis=1) >= 175) & (np.ptp(pixels[:, :3], axis=1) <= 55)
+            if np.mean(pale | (pixels[:, 3] < 192)) >= .90:
+                cut[region] |= extra
+        if cut.any() and ndi.label(member & ~cut, STRUCTURE)[1] == 1:
+            tile[cut] = 0
+
+
+def strip_residual_rims(rgba, width):
+    """Find a measured continuous collar on a supposedly bare sticker."""
+    from silhouette import strip_to_printed_keyline, strip_uniform_alpha_rim
+
+    solid, _ = label_components(rgba[..., 3] >= 96)
+    residual = np.zeros(solid.shape, dtype=bool)
+    for index, box in enumerate(ndi.find_objects(solid), 1):
+        member = solid[box] == index
+        tile = rgba[box]
+        core = strip_uniform_alpha_rim(tile, member, width)
+        if core is member:
+            traced = strip_to_printed_keyline(tile[..., :3], member, width, residual=True)
+            if traced is not member:
+                collar = tile[..., :3][member & ~traced]
+                low = collar.min(axis=1)
+                chroma = np.ptp(collar, axis=1)
+                white = (low >= 250) & (chroma <= 7)
+                cream = (low >= 221) & (low <= 247) & (chroma >= 4) & (chroma <= 22)
+                if white.mean() >= .02 and cream.mean() >= .50:
+                    core = traced
+        residual[box] |= member & ~core
+    return residual
+
+
+def verify_stripped_artwork(rgba, width, log):
+    """Retry a verified residual collar or detached contour and check again."""
+    from silhouette import detached_contour_fringe
+
+    def defects(candidate):
+        return strip_residual_rims(candidate, width) | detached_contour_fringe(candidate, width)
+
+    residual = defects(rgba)
+    if not residual.any():
+        return rgba, {'strip_verified': True}
+    log(f'Rim stripping: retrying {np.count_nonzero(residual):,} residual rim or outline pixels')
+    retry = rgba.copy()
+    retry[residual] = 0
+    remaining = defects(retry)
+    if remaining.any():
+        owners = cut_owners(retry)
+        affected = []
+        for number, (_, _, label, box) in enumerate(numbered_stickers(owners), 1):
+            if np.any(remaining[box] & (owners[box] == label)):
+                affected.append(number)
+        subject = sticker_subject(affected)
+        where = f' on {subject}' if subject else ''
+        raise StageValidationError(f'Rim stripping: a measurable collar or detached outline remains{where} after retry. '
+                                   'Inspect --strip-rims --cut-mask and the artwork edge.')
+    return retry, {'strip_verified': True, 'residual_rim_pixels_removed': int(residual.sum())}
+
+
+def verify_stage_geometry(image, step, expected, gap=None):
+    alpha = np.asarray(image)[..., 3]
+    visible = alpha > 0
+    if not visible.any() or visible.all():
+        raise StageValidationError(f'{step}: expected visible stickers on transparency.')
+    if expected is not None or gap is not None:
+        owners, count = ndi.label(visible, STRUCTURE)
+        require_sticker_count(step, count, expected)
+        if gap is not None:
+            conflicts = spacing_conflicts(owners, gap)
+            if conflicts.any():
+                labels = np.unique(owners[conflicts])
+                affected = sticker_subject(number for number, (_, _, label, _) in
+                                           enumerate(numbered_stickers(owners), 1) if label in labels)
+                raise StageValidationError(f'{step}: less than {gap}px of transparent clearance for {affected}.')
+
+
+def run_planned_cleanup(image, border, gap, max_trim, grid, log, expects, *,
+                        anchors=None, border_strategy='radiate'):
     """Run the same stages and use the same defaults as the printed commands."""
     stages = []
     expected = expects if expects is not None else (sum(grid) if grid else None)
     for step in PLANNED_STAGES:
         log(f'Starting {step}')
+        if step == 'layout':
+            bare_artwork = image
         image, details = run_stage(image, step, border, gap, max_trim,
                                    grid if step in ('make-transparent', 'strip-rims') else None,
-                                   log, expects=expected)
+                                   log, expects=expected, artwork_verified=step == 'add-rims',
+                                   border_strategy=border_strategy, anchors=anchors if step in ('make-transparent', 'strip-rims') else None)
+        if step == 'make-transparent':
+            if 'sticker_count' not in details:
+                raise StageValidationError(f"Make transparent: {details['review_note']}")
+            if anchors is None and expected is None:
+                # Carry a verified count from earlier when faint bridges make
+                # later alpha components ambiguous.
+                expected = details['sticker_count'] if details.get('separation_inferred_gap') else None
+            verify_stage_geometry(image, 'Make transparent', None)
+        elif step == 'strip-rims':
+            expected = details['sticker_count'] if expected is None else expected
+            verify_stage_geometry(image, 'Rim stripping', expected)
+        elif step == 'layout':
+            verify_stage_geometry(image, 'Layout', expected, gap)
+        else:
+            try:
+                verify_stage_geometry(image, 'Rim finish', expected, gap)
+            except StageValidationError:
+                log('Rim finish: retrying layout with extra clearance')
+                image, layout = run_stage(bare_artwork, 'layout', border, gap + 2, max_trim, verbose=log,
+                                          expects=expected)
+                verify_stage_geometry(image, 'Layout retry', expected, gap + 2)
+                layout['stage_verified'] = True
+                stages[-1]['details'] = layout
+                image, details = run_stage(image, step, border, gap, max_trim, verbose=log,
+                                           expects=expected, artwork_verified=True, border_strategy=border_strategy)
+                verify_stage_geometry(image, 'Rim finish', expected, gap)
+        details['stage_verified'] = True
         stages.append({'stage': step, 'details': details})
         log(f'Completed {step}')
     strip, layout, finish = (stage['details'] for stage in stages[1:])
-    finish.update(background=strip.get('background', stages[0]['details'].get('background')),
-                  placements=layout['placements'], layout_repacked=layout['layout_repacked'],
-                  separation_artwork_pixels=strip.get('separation_artwork_pixels', 0),
-                  separation_seam_pixels=strip.get('separation_seam_pixels', 0),
-                  replaced_white_borders=strip.get('removed_white_borders', []))
-    for key in ('source_opacity_fringe_pixels', 'traced_white_rim_pixels', 'sampled_paper_rim_trims',
-                'sampled_edge_trims', 'review_note'):
-        if key in strip:
-            finish[key] = strip[key]
+    finish_details = {**stages[0]['details'], **strip, **finish}
+    if 'sticker_numbers' in strip:
+        finish_details['sticker_numbers'] = strip['sticker_numbers']
+    finish_details.update(placements=layout['placements'], layout_repacked=layout['layout_repacked'],
+                          separation_artwork_pixels=strip.get('separation_artwork_pixels', stages[0]['details'].get(
+                              'separation_artwork_pixels', 0)),
+                          separation_rim_only_pixels=strip.get('separation_rim_only_pixels', 0),
+                          separation_seam_pixels=strip.get('separation_seam_pixels', 0),
+                          replaced_white_borders=strip.get('removed_white_borders', []))
+    if review := cleanup_review(finish_details):
+        finish_details['review_note'] = ' '.join(filter(None, (finish.get('review_note'), review)))
+    stages[-1]['details'] = finish_details
     return image, stages
 
 
 def execute_pipeline(image, steps, border, gap, max_trim, grid, log,
-                     anchors=None, expects=None, inset=None, rim_sticker=None, keyline=1, border_strategy='radiate'):
+                     anchors=None, expects=None, inset=None, rim_sticker=None, keyline=1, border_strategy='radiate',
+                     between=None, allow_artwork_cut=False):
     current = image.convert('RGBA')
     report = {'stages':[]}
     prior_review = current.info.get('stixcut-review')
     stamp = current.info.get('stixcut-cleanup')
-    rim_version = f'add-rims-2-{border_strategy}'
+    rim_version = f'add-rims-3-{border_strategy}'
     if rim_sticker is not None:
-        rim_version += f'-sticker-{rim_sticker}'
+        rim_version += f'-sticker-{sticker_range_text(rim_sticker)}'
     if steps == ['add-rims'] and stamp == cleanup_stamp(
             current, border, gap, max_trim, grid, anchors, version=rim_version):
         _, count = ndi.label(np.asarray(current)[..., 3] > 0, STRUCTURE)
@@ -2311,185 +3417,24 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log,
         if prior_review:
             details['review_note'] = prior_review
         return current, {'stages': [{'stage': 'add-rims', 'details': details}], 'unchanged': True}
+    sticker_points = None
     for step in steps:
         log('Starting '+step)
         if step == 'all':
-            prepared = current
-            report['stages'].append({'stage':'background','method':'protected mask segmentation'})
-            log('Background: isolate stickers and clear the exterior')
-            from border_polish import finished_white_sheet, pale_edge_ridges
-            from silhouette import (coated_source_artwork, detached_contour_fringe, prepare_tiles, shared_white_rims,
-                                    recover_patchy_panel_rims, stray_margin_lines, thin_pale_edge_trace)
-            rgba = np.asarray(prepared)
-            if anchors is None and grid is None and max_trim and (rgba[..., 3] == 0).any():
-                _, count = ndi.label(rgba[..., 3] > 0, STRUCTURE)
-                if 0 < count <= 32:
-                    # Check for an old rim under the finished white edge.
-                    excess, _ = recover_patchy_panel_rims(rgba.copy(), max_trim, finished_border=border)
-                    if excess:
-                        require_sticker_count('Sticker boundaries', count, expects)
-                        current, report['stages'] = run_planned_cleanup(
-                            prepared, border, gap, max_trim, grid, log, count)
-                        continue
-            coated = coated_source_artwork(rgba, max_trim, grid) if anchors is None else None
-            cream_patch = np.zeros_like(rgba)
-            shared_rims, artwork = shared_white_rims(rgba, max_trim, cream_patch=cream_patch,
-                                                      layered_only=coated is not None)
-            if coated is not None:
-                # The layered-only probe cannot rule out ordinary white joins elsewhere.
-                try:
-                    rendered, stages = run_planned_cleanup(current, border, gap, max_trim, grid, log, expects)
-                except StageValidationError:
-                    raise
-                except (ReviewRequired, ValueError) as exc:
-                    log(f'The staged pass needs additional contour recovery: {exc}')
-                else:
-                    report['stages'][-1:] = stages
-                    current = rendered
-                    continue
-                if shared_rims.any():
-                    coated = None
-                else:
-                    bare, fringe_details = coated
-                    rgba = np.where(bare[..., None], rgba, 0)
-                cream_patch.fill(0)
-                shared_rims, artwork = shared_white_rims(rgba, max_trim, cream_patch=cream_patch)
-            shared_rim_pixels = int(shared_rims.sum())
-            finished = (finished_white_sheet(rgba, border, max_trim)
-                        if coated is None and grid is None and anchors is None and not shared_rim_pixels else None)
-            if finished is not None:
-                labels, count, rim_pixels = finished
-                require_sticker_count('Sticker boundaries', count, expects)
-                rendered, details = arrange(rgba, labels > 0, border=0, gap=gap)
-                for action in details['border_actions']:
-                    action.update(action='keep', reason='verified smooth white rim at the requested width')
-                details.update(background='source_alpha', sticker_count=count, separated_components=count,
-                               separation_pixels=0, separation_seam_pixels=0, separation_artwork_pixels=0,
-                               replaced_white_borders=[], stickers_without_verified_rim=[],
-                               white_border_pixels=rim_pixels)
-                report['stages'].append({'stage':'normalize','details':details})
-                current = Image.fromarray(rendered)
-                log(f'Verification: kept {count} stickers with finished white rims')
-                log('Completed '+step)
-                continue
-            lines = stray_margin_lines(rgba[..., 3])
-            ridges = pale_edge_ridges(rgba, margin=1) if (rgba[..., 3] == 0).any() else np.zeros_like(lines)
-            lines &= ~artwork
-            ridges &= ~artwork
-            removed = lines | ridges | shared_rims
-            repaired = cream_patch[..., 3] > 0
-            if removed.any() or repaired.any():
-                rgba = rgba.copy()
-                rgba[removed] = 0
-                rgba[repaired] = cream_patch[repaired]
-            ghost_pixels = thin_rim_pixels = 0
-            if max_trim and (rgba[..., 3] == 0).any():
-                # Strip the detached remainder before segmentation can count
-                # it as artwork or bridge it to the main sticker.
-                ghosts = detached_contour_fringe(rgba, max_trim)
-                ghost_pixels = int(ghosts.sum())
-                if ghost_pixels:
-                    rgba = rgba.copy()
-                    rgba[ghosts] = 0
-                    artwork &= ~ghosts
-                if shared_rim_pixels:
-                    thin_rim = thin_pale_edge_trace(rgba) & artwork
-                    thin_rim_pixels = int(thin_rim.sum())
-                    if thin_rim_pixels:
-                        rgba[thin_rim] = 0
-                        artwork &= ~thin_rim
-            core, details, pieces = prepare_tiles(rgba, grid=grid, anchors=anchors,
-                                                  max_trim=0 if coated is not None else max_trim,
-                                                  protected_artwork=artwork)
-            expected = expects if expects is not None else sum(grid) if grid else None
-            validate_segmentation(details, expected, guided=anchors is not None)
-            if anchors is None and any(item.get('patchy_panel_rim_pixels')
-                                       for item in details['replaced_white_borders']):
-                current, report['stages'] = run_planned_cleanup(
-                    prepared, border, gap, max_trim, grid, log, details['sticker_count'])
-                continue
-            if coated is not None:
-                details.update(fringe_details)
-            if shared_rim_pixels:
-                details['shared_white_rim_pixels'] = shared_rim_pixels
-            if ghost_pixels:
-                details['detached_contour_fringe_pixels'] = ghost_pixels
-            if thin_rim_pixels:
-                details['thin_pale_edge_pixels'] = thin_rim_pixels
-            minimum_gap = min(gap, 5) if shared_rim_pixels else 3
-            if ridges.any():
-                details['pale_edge_ridge_pixels_removed'] = int(ridges.sum())
-            if lines.any():
-                details['stray_margin_line_pixels_removed'] = int(lines.sum())
-            reuse_borders = (coated is None and details['background'] == 'source_alpha'
-                             and not details.get('removed_baked_dark_gutters'))
-            if not reuse_borders:
-                rgba = np.where(core[..., None], rgba, 0)
-            log(f'Border: inspect existing rims, polish ragged edges, or rebuild at {border}px')
-            log(f'Separate: target {gap}px transparent clearance, minimum {minimum_gap}px')
-            contour_scale = 3.2 if details['background'] == 'pale_checkerboard' else 1.6
-            if coated is not None:
-                contour_scale = NEW_RIM_SMOOTHING
-            # A complete set of old rims and no cut through the artwork are
-            # evidence that the original contours can guide a safe redraw.
-            redraw_source_contours = (reuse_borders and not details['separation_pixels'] and
-                                      len(details['replaced_white_borders']) == details['sticker_count'])
-            tinted_rims = {rim['source_label'] for rim in details['replaced_white_borders']
-                           if rim.get('tinted_rim_pixels')}
-            source_rim_reasons = {
-                rim['source_label']: reason
-                for rim in details['replaced_white_borders']
-                for key, reason in (('extrapolated_white_rim_pixels', 'white rim traced across white artwork'),
-                                    ('off_white_rim_pixels', 'off-white rim over a dark keyline'),
-                                    ('uneven_white_rim_pixels', 'uneven old white rim'),
-                                    ('patchy_panel_rim_pixels', 'remaining white rim around colored panels'),
-                                    ('printed_keyline_rim_pixels', 'pale rim traced to the printed keyline'),
-                                    ('partial_pale_rim_pixels', 'pale rim on supported sides'),
-                                    ('neutral_paper_rim_pixels', 'neutral rim outside the tinted paper'),
-                                    ('uniform_alpha_rim_pixels', 'uniform rim measured from the transparent contour'),
-                                    ('layered_rim_pixels', 'layered or uneven exterior rim'),
-                                    ('rim_fringe_pixels', 'pale fringe under the old rim'))
-                if rim.get(key)
-            }
-            nudge_rim_joins = (details['separation_seam_pixels'] > 0 and
-                               details['separation_seam_pixels'] == details['separation_rim_only_pixels'])
-            try:
-                rendered, layout = arrange(rgba, core, border=border, gap=gap, pieces=pieces,
-                                           reuse_borders=reuse_borders,
-                                           redraw_source_contours=redraw_source_contours,
-                                           replace_tinted_rims=tinted_rims,
-                                           source_rim_reasons=source_rim_reasons,
-                                           contour_scale=contour_scale, nudge_rim_joins=nudge_rim_joins)
-            except ReviewRequired:
-                if gap == minimum_gap:
-                    raise
-                log(f'Preferred clearance could not fit. Retrying with {minimum_gap}px transparent gutters')
-                rendered, layout = arrange(rgba, core, border=border, gap=minimum_gap, pieces=pieces,
-                                           reuse_borders=reuse_borders,
-                                           redraw_source_contours=redraw_source_contours,
-                                           replace_tinted_rims=tinted_rims,
-                                           source_rim_reasons=source_rim_reasons,
-                                           contour_scale=contour_scale, nudge_rim_joins=nudge_rim_joins)
-            details.update(layout)
-            identified_rims = {item['source_label'] for item in details['replaced_white_borders']}
-            details['stickers_without_verified_rim'] = [
-                item['source_label'] for item in layout['placements'] if item['source_label'] not in identified_rims
-            ]
-            redrawn = {item['source_label'] for item in layout['border_actions'] if item['action'] in ('redraw', 'none')}
-            details['replaced_white_borders'] = [rim for rim in details['replaced_white_borders']
-                                                  if rim['source_label'] in redrawn]
-            details['separated_components'] = ndi.label(rendered[..., 3] > 0, STRUCTURE)[1]
-            require_sticker_count('Finished layout', details['separated_components'], details['sticker_count'])
-            review = cleanup_review(details)
-            if review:
-                details['review_note'] = review
-            report['stages'].append({'stage':'normalize','details':details})
-            current = Image.fromarray(rendered)
-            log(f"Verification: {details['sticker_count']} stickers, {details['separated_components']} separated components")
+            current, report['stages'] = run_planned_cleanup(
+                current, border, gap, max_trim, grid, log, expects,
+                anchors=anchors, border_strategy=border_strategy)
         else:
             current, details = run_stage(current, step, border, gap, max_trim, grid, log,
                                          expects=expects, inset=inset, rim_sticker=rim_sticker, keyline=keyline,
-                                         border_strategy=border_strategy)
+                                         border_strategy=border_strategy, sticker_points=sticker_points,
+                                         between=between, allow_artwork_cut=allow_artwork_cut)
+            if step == 'layout' and rim_sticker is not None:
+                placements = details['placements']
+                resolve_sticker_numbers(rim_sticker, len(placements))
+                numbers = details['sticker_numbers']
+                ordered = sorted(placements, key=lambda item: numbers[item['source_label']])
+                sticker_points = [item['artwork_point'] for item in ordered]
             report['stages'].append({'stage':step,'details':details})
         log('Completed '+step)
     if steps in (['all'], ['polish'], ['strip'], ['strip-rims'], ['make-transparent'], ['layout'], ['add-rims'], ['border'], ['keyline']) and current.size == image.size:
@@ -2516,6 +3461,85 @@ def execute_pipeline(image, steps, border, gap, max_trim, grid, log,
     else:
         current.info.pop('stixcut-cleanup', None)
     return current,report
+
+
+def iter_sticker_reports(stages):
+    for stage in stages:
+        selected = stage.get('details', {}).get('selected_sticker_details')
+        if selected:
+            for details in selected.values():
+                yield {'stage': stage['stage'], 'details': details}
+        else:
+            yield stage
+
+
+def debug_sticker_methods(report):
+    """Summarize the recorded decisions in sticker reading order."""
+    names = {
+        'printed_keyline_rim_pixels': 'printed keyline',
+        'extrapolated_white_rim_pixels': 'width extrapolated over white',
+        'sampled_white_rim_pixels': 'sampled white rim',
+        'sampled_ivory_rim_pixels': 'sampled ivory rim',
+        'uniform_alpha_rim_pixels': 'width from opacity',
+        'uneven_white_rim_pixels': 'uneven white rim',
+        'partial_pale_rim_pixels': 'partial pale rim',
+        'patchy_panel_rim_pixels': 'patchy pale rim',
+        'neutral_paper_rim_pixels': 'neutral rim on tinted paper',
+        'layered_rim_pixels': 'layered rim',
+        'tinted_rim_pixels': 'tinted rim',
+        'off_white_rim_pixels': 'off-white over keyline',
+        'baked_paper_pixels': 'baked paper rim',
+        'rim_fringe_pixels': 'pale fringe',
+        'join_residue_pixels': 'join residue',
+    }
+    methods = {}
+
+    def add(number, method):
+        seen = methods.setdefault(number, [])
+        if method not in seen:
+            seen.append(method)
+
+    for stage in iter_sticker_reports(report['stages']):
+        details = stage.get('details', {})
+        numbers = details.get('sticker_numbers', {})
+        placements = details.get('placements', [])
+        if placements and not numbers:
+            boxes = [(slice(y0, y1), slice(x0, x1)) for item in placements
+                     for x0, y0, x1, y1 in (item['source_box'],)]
+            numbers = {placements[label - 1]['source_label']: number
+                       for number, (_, _, label, _) in enumerate(number_sticker_boxes(boxes), 1)}
+        if selected := details.get('selected_sticker'):
+            numbers = dict.fromkeys(numbers or [1], selected)
+        for trim in details.get('residual_keyline_trims', []):
+            label = trim['source_label']
+            add(numbers.get(label, label), trim['method'])
+        for label in details.get('keyline_rim_stickers', []):
+            add(numbers.get(label, label), 'printed keyline')
+        for label in details.get('shared_rim_stickers', []):
+            add(numbers.get(label, label), 'shared rim')
+        rims = details.get('removed_white_borders', details.get('replaced_white_borders', []))
+        if stage['stage'] == 'add-rims' and any(item['stage'] == 'strip-rims' for item in report['stages']):
+            rims = []
+        for item in rims:
+            label = item['source_label']
+            used = [name for key, name in names.items() if item.get(key)]
+            for method in used or ['white rim']:
+                add(numbers.get(label, label), method)
+        for number in details.get('straight_edge_tab_pixels_removed', {}):
+            add(number, 'pale tabs')
+        for number in details.get('attached_rim_matte_pixels_by_sticker', {}):
+            add(details.get('selected_sticker', number), 'attached rim matte')
+        for number in details.get('rims_removed_after_separation', {}):
+            add(number, 'old rim removed after separation')
+        for label in details.get('stickers_without_verified_rim', []):
+            if numbers.get(label, label) not in methods:
+                add(numbers.get(label, label), 'no verified old rim')
+        for item in details.get('border_actions', ()):
+            label = item['source_label']
+            if item['action'] in ('redraw', 'polish', 'keep'):
+                add(numbers.get(label, label), {'redraw': 'new rim', 'polish': 'smoothed rim',
+                                                'keep': 'existing rim kept'}[item['action']])
+    return '; '.join(f'{number} {", ".join(methods[number])}' for number in sorted(methods))
 
 
 def cleanup_command(path, flags):
@@ -2588,13 +3612,23 @@ def source_anchor(rgba, box):
 def print_cleanup_plan(path, args, step, grid, anchors=None):
     display_path = path if path is not None else Path('sheet.png')
     print(f'PLAN ONLY: {display_path} (no files changed)')
-    border_flags = ['--border'] if args.border == 5 else ['--step', 'border', '--border', str(args.border)]
+    if args.border == 5:
+        border_flags = ['--border']
+    elif args.rim_sticker is not None:
+        border_flags = ['--border', str(args.border)]
+    else:
+        border_flags = ['--step', 'border', '--border', str(args.border)]
     if isinstance(args.inset, int):
         cut = (f'Cut {args.inset}px off every sticker.', ['--cut', str(args.inset)])
+    elif args.inset and len(set(args.inset.values())) == 1 and isinstance(next(iter(args.inset)), range):
+        width = next(iter(args.inset.values()))
+        selection = sticker_range_text(args.inset)
+        cut = (f'Cut {width}px off each selected sticker.', ['--sticker', selection, '--cut', str(width)])
     else:
         cut = ('Cut the specified width off each selected sticker.',
                [arg for sticker, width in (args.inset or {}).items()
-                for arg in ('--sticker', str(sticker), '--cut', str(width))])
+                for arg in ('--sticker', sticker_range_text(sticker),
+                            '--cut', str(width))])
     actions = {
         'make-transparent': ('Run --strip-background, then identify and count sticker shapes.',
                              ['--make-transparent']),
@@ -2624,28 +3658,44 @@ def print_cleanup_plan(path, args, step, grid, anchors=None):
         actions[stage] = (f'{action} Strategy: {strategy}.', flags + ['--border-strategy', strategy])
         if args.max_trim != 24:
             actions[stage][1].extend(['--max-trim', str(args.max_trim)])
+    if args.rim_sticker is not None:
+        selection = sticker_range_text(args.rim_sticker)
+        subject = 'sticker' if selection.isdecimal() else 'stickers'
+    if step in SELECTABLE_CLEANUP_STAGES and args.rim_sticker is not None:
+        action, flags = actions[step]
+        actions[step] = (f'{action} Apply to {subject} {selection}.',
+                         [*flags, '--sticker', selection])
     if step == 'keyline' and args.rim_sticker is not None:
         _, flags = actions['keyline']
-        actions['keyline'] = (f'Add a {args.keyline or 1}px gray keyline to sticker {args.rim_sticker}.',
-                              [*flags, '--sticker', str(args.rim_sticker)])
+        actions['keyline'] = (f'Add a {args.keyline or 1}px gray keyline to {subject} {selection}.',
+                              [*flags, '--sticker', selection])
     if step in ('border', 'add-rims') and args.rim_sticker is not None:
-        flags = ['--sticker', str(args.rim_sticker), *actions[step][1]]
+        flags = ['--sticker', selection, *actions[step][1]]
         if args.grid:
             flags.extend(['--grid', args.grid])
-        actions[step] = (f'Build a {args.border}px white rim around sticker {args.rim_sticker}. '
+        actions[step] = (f'Build a {args.border}px white rim around {subject} {selection}. '
                          f'Strategy: {args.border_strategy or "radiate"}.', flags)
     if args.layout_and_rims:
         action, flags = actions['add-rims']
         actions['add-rims'] = ('Lay out the sheet, then ' + action[0].lower() + action[1:],
                                ['--layout', *flags])
     if args.grid:
-        for stage in ('make-transparent', 'strip-rims', 'strip', 'separate', 'inset', 'keyline', 'border'):
+        for stage in ('make-transparent', 'strip-rims', 'strip', 'separate', 'inset', 'keyline', 'border', 'polish', 'cleanup'):
             actions[stage][1].extend(['--grid', args.grid])
         if step in ('all', 'make-transparent', 'strip-rims', 'strip', 'separate'):
             print(f'  Stickers per row, top to bottom: {", ".join(map(str, grid))}')
-    planned_count = args.expects if args.expects is not None else (sum(grid) if grid else None)
+    if step == 'separate' and args.between:
+        _, flags = actions['separate']
+        flags.extend(['--between', ','.join(map(str, args.between))])
+        actions['separate'] = (f'Open a transparent gap between {sticker_subject(args.between)}.', flags)
+    if step == 'separate' and args.allow_artwork_cut:
+        actions['separate'][1].append('--force')
+    planned_count = args.expects if args.expects is not None else (sum(grid) if grid and not args.between else None)
     if planned_count is not None:
-        for stage in ('strip', 'strip-rims', 'layout', 'add-rims', 'inset', 'separate', 'keyline', 'border'):
+        count_stages = ('strip', 'strip-rims', 'layout', 'add-rims', 'inset', 'separate', 'keyline', 'border')
+        if args.rim_sticker is not None:
+            count_stages += ('polish', 'cleanup')
+        for stage in count_stages:
             actions[stage][1].extend(['--expects', str(planned_count)])
     if args.measure_border:
         print('  Measure the existing white rims. This only reads the image.')
@@ -2687,7 +3737,8 @@ def print_cleanup_plan(path, args, step, grid, anchors=None):
         action, flags = actions[step]
         if args.cut_mask:
             flags = ['--cut-mask', *flags]
-            action = 'Preview the rim cut.' if step == 'strip-rims' else 'Preview the fixed-width cut.'
+            action = {'strip-rims': 'Preview the rim cut.', 'inset': 'Preview the fixed-width cut.',
+                      'separate': 'Preview the split.'}[step]
         print(f'  1. {action}\n     {cleanup_command(display_path, flags + output_flags)}')
         if args.cut_mask:
             print(f'  2. Save {display_path.stem}-cut-mask.png with removed pixels in white.')
@@ -2701,40 +3752,51 @@ def print_cleanup_plan(path, args, step, grid, anchors=None):
             with Image.open(path) as source:
                 if step in ('all', 'layout') or args.layout_and_rims:
                     steps = ['layout', 'add-rims'] if args.layout_and_rims else [step]
-                    result, report = execute_pipeline(
-                        source, steps, args.border, args.gap, args.max_trim, grid,
-                        lambda _: None, anchors=anchors, expects=args.expects, rim_sticker=args.rim_sticker,
-                        border_strategy=args.border_strategy or 'radiate')
-                    layout = next((entry['details'] for entry in report['stages']
-                                   if entry['stage'] == 'layout'), report['stages'][-1]['details'])
-                    placements = layout.get('placements')
-                    if placements:
-                        boxes = []
-                        for item in placements:
-                            left, top, right, bottom = item['source_box']
-                            x, y = item['artwork_origin']
-                            boxes.append((slice(y, y + bottom - top), slice(x, x + right - left)))
-                        print(f'  Output canvas {result.width} × {result.height}px')
-                        ordered = number_sticker_boxes(boxes, grid if args.rim_sticker else None)
-                        marks = None
-                        if step == 'all':
-                            rgba = np.asarray(source.convert('RGBA'))
-                            points, marks = [], []
-                            for _, _, index, (y, x) in ordered:
-                                placement = placements[index - 1]
-                                box = placement['source_box']
-                                left, top, _, _ = box
-                                ax, ay = (anchors[placement['source_label'] - 1] if anchors is not None
-                                          else source_anchor(rgba, box))
-                                points.append([ax, ay])
-                                marks.append((x.start + ax * (source.width - 1) - left,
-                                              y.start + ay * (source.height - 1) - top))
-                            print(f"  Source anchor points in sticker-number order  --anchors '{json.dumps(points)}'")
-                        print_numbered_layout(ordered, canvas_size=result.size, anchor_marks=marks)
-                        return
+                    try:
+                        result, report = execute_pipeline(
+                            source, steps, args.border, args.gap, args.max_trim, grid,
+                            lambda _: None, anchors=anchors, expects=args.expects, rim_sticker=args.rim_sticker,
+                            border_strategy=args.border_strategy or 'radiate')
+                    except (ValueError, ReviewRequired) as exc:
+                        print(f'  Predicted output unavailable: {exc}')
+                        print('  Showing detected stickers on the source canvas.')
+                    else:
+                        layout = next((entry['details'] for entry in report['stages']
+                                       if entry['stage'] == 'layout'), report['stages'][-1]['details'])
+                        placements = layout.get('placements')
+                        if placements:
+                            boxes = []
+                            for item in placements:
+                                left, top, right, bottom = item['source_box']
+                                x, y = item['artwork_origin']
+                                boxes.append((slice(y, y + bottom - top), slice(x, x + right - left)))
+                            print(f'  Output canvas {result.width} × {result.height}px')
+                            ordered = number_sticker_boxes(boxes)
+                            if args.layout_and_rims and args.rim_sticker is not None:
+                                numbers = layout['sticker_numbers']
+                                ordered.sort(key=lambda sticker: numbers[placements[sticker[2] - 1]['source_label']])
+                            marks = None
+                            if step == 'all':
+                                rgba = np.asarray(source.convert('RGBA'))
+                                points, marks = [], []
+                                for _, _, index, (y, x) in ordered:
+                                    placement = placements[index - 1]
+                                    box = placement['source_box']
+                                    left, top, _, _ = box
+                                    ax, ay = (anchors[placement['source_label'] - 1] if anchors is not None
+                                              else source_anchor(rgba, box))
+                                    points.append([ax, ay])
+                                    marks.append((x.start + ax * (source.width - 1) - left,
+                                                  y.start + ay * (source.height - 1) - top))
+                                print(f"  Source anchor points in sticker-number order  --anchors '{json.dumps(points)}'")
+                            print_numbered_layout(ordered, canvas_size=result.size, anchor_marks=marks)
+                            return
+
                 rgba = np.asarray(source.convert('RGBA'))
             mask = rgba[..., 3] > 0
-            if step in ('inset', 'keyline') or args.rim_sticker is not None:
+            if step == 'separate' and grid:
+                owners = _grid_owners(rgba, mask, grid)
+            elif step in ('inset', 'keyline') or args.rim_sticker is not None:
                 if mask.all():
                     raise ReviewRequired('Run --make-transparent before numbering stickers.')
                 owners = cut_owners(rgba, grid)
@@ -2742,9 +3804,22 @@ def print_cleanup_plan(path, args, step, grid, anchors=None):
                 rims, artwork = shared_white_rims(rgba, args.max_trim)
                 if rims.any():
                     rgba = np.where(rims[..., None], 0, rgba)
-                shapes, _, _ = find_silhouettes(rgba, grid, protected_artwork=artwork)
+                try:
+                    shapes, _, _ = find_silhouettes(rgba, grid, protected_artwork=artwork)
+                except ValueError:
+                    if grid is None:
+                        raise
+                    print('  Grid could not be previewed. Showing automatic source detection.')
+                    grid = None
+                    shapes, _, _ = find_silhouettes(rgba, protected_artwork=artwork)
                 owners, _ = label_components(shapes)
-            print_numbered_layout(numbered_stickers(owners, grid))
+            if grid is not None and owners.max() != sum(grid):
+                print('  Requested grid differs from the detected stickers. Showing source reading order.')
+                grid = None
+            ordered = numbered_stickers(owners, grid)
+            if step == 'separate' and grid:
+                ordered.sort(key=lambda sticker: sticker[2])
+            print_numbered_layout(ordered)
         except (OSError, ValueError, ReviewRequired) as exc:
             print(f'  Cannot preview this sheet: {exc}')
 
@@ -2827,6 +3902,30 @@ def print_option_help(parser, argv):
         print('  --grid 3x2    3 rows of 2 stickers each, 6 total')
         print('  --grid 3.4.3  3 in the top row, 4 in the middle, 3 in the bottom, 10 total')
         print('\nIf you also pass --expects, it must match the grid total.')
+    if {'split', 'between', 'allow_artwork_cut'}.intersection(destinations):
+        print('\nRun on a transparent PNG')
+        print('  cleanup "sheet.png" --split --plan')
+        print('  cleanup "sheet.png" --split --copy')
+        print('  cleanup "sheet.png" --split --grid 2x4 --expects 8 --gap 5 --copy')
+        print('  cleanup "sheet.png" --split --grid 2x4 --between 2,6 --force --copy')
+        print('  cleanup "sheet.png" --split --grid 2x4 --force --cut-mask')
+        print('\n--plan shows the detected sticker layout without editing the file.')
+        print('--grid 2x4 guides the cut using two rows of four. Use 3.4 for uneven rows.')
+        print('--expects 8 checks the final count before saving.')
+        print('--gap sets the target clearance in pixels. The default is 5 and the minimum is 3.')
+        print('--copy writes sheet-clean.png. Without it the command replaces the input after backing it up.')
+        print('--between 2,6 limits the cut to those two cells. Grid numbers run left to right, then top to bottom.')
+        print('--force permits cuts through printed pixels. With no --between, it applies to the whole sheet.')
+        print('--cut-mask saves a PNG marking the pixels the split would remove.')
+        print('Use --make-transparent first if the sheet still has a background.')
+        print('--step separate is equivalent to --split.')
+    return True
+
+
+def skip_cut_mask(path):
+    if path.suffix.lower() != '.png' or not path.stem.lower().endswith('-cut-mask'):
+        return False
+    print(f'INFO {path.name}: skipping cut mask')
     return True
 
 
@@ -2844,12 +3943,13 @@ def cli(argv=None):
     p.add_argument('--layout', action='store_true',
                    help='Arrange bare stickers on a 7:4 canvas, reserving room for the final rims and gap')
     p.add_argument('--add-rims', action='store_true',
-                   help='Add and smooth white rims in place. Use --sticker N to rim only that sticker.')
+                   help='Add and smooth white rims in place. Use --sticker NUMBERS to select which stickers receive rims.')
     p.add_argument('--keyline', metavar='PIXELS', type=int,
                    help='Draw a gray line inside existing white rims. Accepts any positive width and warns above 5px. '
-                        'Use --sticker N for one sticker.')
-    p.add_argument('--sticker', metavar='N', action='append', type=int,
-                   help='Select a sticker for --cut, --border, --add-rims, or --keyline, left to right then top to bottom. '
+                        'Use --sticker NUMBERS to select which stickers receive keylines.')
+    p.add_argument('--sticker', metavar='NUMBERS', action='append', type=parse_sticker_ranges,
+                   help='Select stickers for --cut, --strip-rims, --cleanup, --polish, --border, --add-rims, or --keyline. '
+                        'Use 2,4,5 for a list or 2-5 for an inclusive range. Number stickers left to right within each row. '
                         'Use --grid to supply row counts and --plan to see the numbered layout.')
     p.add_argument('--cut', metavar='PIXELS', action='append', type=int,
                    help='Cut a fixed width off a selected sticker, including artwork at its edge. '
@@ -2857,31 +3957,37 @@ def cli(argv=None):
                         'Use --sticker 2 --cut 5 to cut 5 pixels from sticker 2. Repeat the pair for other stickers.')
     p.add_argument('--cut-mask', action='store_true',
                    help='Save a -cut-mask.png preview without changing the source. White pixels will be removed. '
-                        'Previews --strip-rims by default, or a fixed cut with --cut.')
+                        'Previews --strip-rims by default, or use with --cut or --split.')
     p.add_argument('--strip-background', action='store_true', help='Remove the sheet background and keep sticker artwork in place')
     p.add_argument('--background-only', dest='strip_background', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--strip', action='store_true',
                    help='Run --strip-background followed by --strip-rims')
     p.add_argument('--strip-only', dest='strip_rims', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--cleanup', action='store_true',
-                   help='Remove pale edge residue, detached outlines, and specks from transparent PNGs')
+                   help='Remove edge residue, detached specks, and faint export links from transparent PNGs')
     p.add_argument('--polish', action='store_true',
                    help='Smooth existing thin white rims in place, trimming ridges and filling small defects')
     p.add_argument('--polish-only', dest='polish', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--measure-border', '--measure-borders', '--measure', '--check-borders', '--check',
                    action='store_true', help='Estimate white border thickness in pixels without writing files')
     p.add_argument('--border-only', action='store_true', help=argparse.SUPPRESS)
-    p.add_argument('--split', action='store_true', help='Open transparent gaps between stickers')
+    p.add_argument('--split', action='store_true',
+                   help='Open gaps across a transparent sheet. Use --split --help for examples.')
+    p.add_argument('--between', metavar='N,M', help='Limit --split to two sticker numbers in the supplied --grid.')
+    p.add_argument('--force', '--allow-artwork-cut', dest='allow_artwork_cut', action='store_true',
+                   help='Permit --split to cut colored artwork on the selected pair or across the sheet.')
     p.add_argument('--separate-only', dest='split', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--revert', nargs='?', type=int, const=1, metavar='N',
                    help='Step back N in-place backups from .originals and consume those backups (default 1). '
                         'Also accepted as the command revert.')
-    p.add_argument('--plan',action='store_true',help='Show action order and standalone commands. A filename is optional.')
+    p.add_argument('--plan', action='store_true',
+                   help='Show action order and standalone commands. A filename is optional. Also accepted as plan.')
     p.add_argument('--verbose',action='store_true',help='Report each stage while it runs')
-    p.add_argument('--border', nargs='?', type=int, default=5, metavar='N',
+    p.add_argument('--border', nargs='?', type=int, default=argparse.SUPPRESS, metavar='N',
                    help='Run the border stage when used alone. With N, set the white rim width in pixels '
                         'for the selected workflow (default 5, range 0 to 24). '
-                        'For a custom width in the border stage, use --step border --border N.')
+                        'Use --border N --sticker K to build a rim on just sticker K. '
+                        'For a custom width on the whole sheet, use --step border --border N.')
     p.add_argument('--border-strategy', choices=('radiate', 'extend'),
                    help='Choose how --border or --add-rims builds the rim. Radiate (default) finds the artwork edge '
                         'and replaces old rim material. Extend adds outside the current visible edge.')
@@ -2897,6 +4003,8 @@ def cli(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ['revert']:
         argv[0] = '--revert'
+    options_end = argv.index('--') if '--' in argv else len(argv)
+    argv[:options_end] = ['--plan' if token == 'plan' else token for token in argv[:options_end]]
     if print_option_help(p, argv):
         return 0
     for index, token in enumerate(argv):
@@ -2914,25 +4022,36 @@ def cli(argv=None):
     args=p.parse_args(argv)
     if args.keyline is not None and args.keyline < 1:
         p.error('--keyline requires a positive pixel width')
+    border_width_given = hasattr(args, 'border')
+    bare_border = args.border_only or (border_width_given and args.border is None)
+    args.border = getattr(args, 'border', None)
     aliases = [(args.make_transparent, 'make-transparent'), (args.strip_rims, 'strip-rims'),
                (args.layout, 'layout'), (args.add_rims, 'add-rims'), (args.keyline is not None, 'keyline'),
                (args.strip_background, 'background'), (args.strip, 'strip'),
-               (args.border_only or args.border is None, 'border'), (args.split, 'separate'),
+               (bare_border, 'border'), (args.split, 'separate'),
                (args.cleanup, 'cleanup'), (args.polish, 'polish')]
     if args.border is None:
         args.border = 5
     chosen = [name for active, name in aliases if active]
+    if (border_width_given and args.sticker and args.step == 'all' and not chosen
+            and args.cut is None and not args.cut_mask):
+        chosen = ['border']
     args.inset = None
     args.rim_sticker = None
     if args.cut is not None:
-        if args.sticker and len(args.sticker) != len(args.cut):
-            p.error('Use --cut PIXELS for every sticker, or pair each --sticker N with its own --cut PIXELS')
-        if min(args.cut) < 1 or (args.sticker and min(args.sticker) < 1):
-            p.error('--sticker and --cut require positive integers')
+        if min(args.cut) < 1:
+            p.error('--cut requires positive integers')
         if args.sticker:
-            args.inset = dict(zip(args.sticker, args.cut))
-            if len(args.inset) != len(args.sticker):
-                p.error('Specify only one cut width per sticker')
+            widths = args.cut * len(args.sticker) if len(args.cut) == 1 else args.cut
+            if len(widths) != len(args.sticker):
+                p.error('Use one --cut width for all selected stickers or one width per --sticker argument')
+            args.inset = {}
+            for group, width in zip(args.sticker, widths):
+                for selected in group:
+                    if any(selected.start < prior.stop and prior.start < selected.stop and width != old
+                           for prior, old in args.inset.items()):
+                        p.error('Specify only one cut width per sticker')
+                    args.inset[selected] = width
         else:
             if len(args.cut) != 1:
                 p.error('Specify one cut width when cutting every sticker')
@@ -2942,15 +4061,17 @@ def cli(argv=None):
         elif args.step != 'inset':
             chosen.append('inset')
     elif args.sticker is not None:
-        if not {'border', 'add-rims', 'keyline'}.intersection([*chosen, args.step]):
-            p.error('Use --sticker N with --cut PIXELS, --border, --add-rims or --keyline')
-        if len(args.sticker) != 1 or args.sticker[0] < 1:
-            p.error('Border and keyline stages take one positive --sticker number')
-        args.rim_sticker = args.sticker[0]
+        selectable = {'border', 'add-rims', 'keyline', *SELECTABLE_CLEANUP_STAGES}
+        if not selectable.intersection([*chosen, args.step]) and not (args.cut_mask and not chosen and args.step == 'all'):
+            p.error('Use --sticker N with --cut, --strip-rims, --cleanup, --polish, --border, --add-rims or --keyline')
+        args.rim_sticker = tuple(sorted({item for group in args.sticker for item in group},
+                                        key=lambda item: (item.start, item.stop)))
     if args.measure_border and (args.revert is not None or args.border_strategy or args.cut_mask or args.copy or args.debug or args.grid or args.anchors or args.expects is not None
                                  or args.step != 'all' or chosen):
         p.error('--measure-border is a read-only mode. Use it without cleanup, revert or output options.')
     if args.revert is not None:
+        if args.between is not None or args.allow_artwork_cut:
+            p.error('--between and --force apply to --split')
         if args.revert < 1:
             p.error('--revert count must be a positive integer')
         if args.border_strategy or args.cut_mask or args.copy or args.debug or args.grid or args.anchors or args.expects is not None or args.step != 'all' or chosen:
@@ -2966,7 +4087,6 @@ def cli(argv=None):
                 stems = set()
                 for candidate in originals.glob('*-orig*.png'):
                     name = candidate.stem
-                    import re
                     match = re.fullmatch(r'(.+)-orig(?:\.(?:[2-9]|[1-9][0-9]+))?', name)
                     if match:
                         stems.add(match.group(1))
@@ -2975,6 +4095,8 @@ def cli(argv=None):
                 targets.append(item)
         failures = 0
         for path in dict.fromkeys(x.resolve() for x in targets):
+            if skip_cut_mask(path):
+                continue
             try:
                 revert_one(path, plan=args.plan, verbose=args.verbose, count=args.revert)
             except Exception as exc:
@@ -2987,11 +4109,13 @@ def cli(argv=None):
         chosen = ['add-rims']
     if len(chosen)>1 or (chosen and args.step!='all'):p.error('Choose a single processing stage')
     step=chosen[0] if chosen else args.step
+    if (args.between is not None or args.allow_artwork_cut) and step != 'separate':
+        p.error('--between and --force apply to --split')
     if args.cut_mask:
         if step == 'all':
             step = 'strip-rims'
-        elif step not in ('strip-rims', 'inset'):
-            p.error('--cut-mask previews --strip-rims or --cut')
+        elif step not in ('strip-rims', 'inset', 'separate'):
+            p.error('--cut-mask previews --strip-rims, --cut, or --split')
     copy_output = args.copy or args.cut_mask
     if args.border_strategy is not None and step not in ('border', 'add-rims'):
         p.error('--border-strategy applies to --border or --add-rims')
@@ -3015,10 +4139,19 @@ def cli(argv=None):
                     raise ValueError()
         except ValueError:
             p.error('--grid must be ROWSxCOLUMNS or dot-separated sticker counts per row, with 1 to 64 cells total')
+    if args.between is not None:
+        match = re.fullmatch(r'([0-9]+),([0-9]+)', args.between)
+        if not grid or not match:
+            p.error('--between requires --grid and two comma-separated sticker numbers, such as 2,6')
+        first, second = sorted(map(int, match.groups()))
+        if not 1 <= first < second <= sum(grid):
+            p.error(f'--between needs two distinct sticker numbers from 1 to {sum(grid)}')
+        args.between = (first, second)
     if args.expects is not None:
         if args.expects < 1:
             p.error('--expects must be a positive sticker count')
-        if step not in ('all', 'strip', 'strip-rims', 'layout', 'add-rims', 'separate', 'inset', 'keyline', 'border'):
+        if (step not in ('all', 'strip', 'strip-rims', 'layout', 'add-rims', 'separate', 'inset', 'keyline', 'border')
+                and not (args.rim_sticker is not None and step in SELECTABLE_CLEANUP_STAGES)):
             p.error('--expects requires full cleanup, --strip, --strip-rims, --layout, --border, --add-rims, --cut, --keyline, or --split')
         if grid is not None and sum(grid) != args.expects:
             p.error(f'--grid specifies {sum(grid)} stickers but --expects is {args.expects}')
@@ -3047,11 +4180,13 @@ def cli(argv=None):
     paths=[]
     for item in args.images:
         if item.is_dir():
-            paths += sorted(x for x in item.iterdir() if x.suffix.lower()=='.png' and not x.stem.endswith(('-clean','-preview','-orig','-cut-mask')))
+            paths += sorted(x for x in item.iterdir() if x.suffix.lower()=='.png' and not x.stem.endswith(('-clean','-preview','-orig')))
         else:paths.append(item)
     paths=list(dict.fromkeys(x.resolve() for x in paths))
     failures=0
     for path in paths:
+        if skip_cut_mask(path):
+            continue
         backup=path.parent/'.originals'/f'{path.stem}-orig.png'
         suffix = '-cut-mask.png' if args.cut_mask else '-clean.png'
         output = path.with_name(path.stem + suffix) if copy_output else path
@@ -3082,12 +4217,14 @@ def cli(argv=None):
             result,report=execute_pipeline(original,steps,args.border,args.gap,args.max_trim,grid,log,
                                            anchors=anchors,expects=args.expects,inset=args.inset,
                                            rim_sticker=args.rim_sticker, keyline=args.keyline or 1,
-                                           border_strategy=args.border_strategy or 'radiate')
+                                           border_strategy=args.border_strategy or 'radiate',
+                                           between=args.between, allow_artwork_cut=args.allow_artwork_cut)
             details = report['stages'][-1]['details']
             expected = args.expects
             if grid and step in ('all', 'strip', 'strip-rims', 'separate'):
                 details['grid_rows'] = grid
-                expected = sum(grid)
+                if args.between is None:
+                    expected = sum(grid)
             if expected is not None:
                 actual = details.get('separated_components')
                 if details.get('stage') in ('border', 'add-rims') and details.get('spacing_verified') is False:
@@ -3119,7 +4256,8 @@ def cli(argv=None):
                 if args.debug:
                     report.update(input=str(path), output=str(path), backup=None)
                     (path.parent/(path.stem+'-report.json')).write_text(json.dumps(report,indent=2,default=str)+'\n')
-                for stage in report['stages']:
+                display_stages = report['stages'][-1:] if steps == ['all'] else report['stages']
+                for stage in iter_sticker_reports(display_stages):
                     review = stage.get('details', {}).get('review_note')
                     if review:
                         print(f'NOTE {path.name}: {review}', file=sys.stderr)
@@ -3141,7 +4279,10 @@ def cli(argv=None):
                     try:
                         os.link(tmp, output)
                     except FileExistsError:
-                        raise FileExistsError(f'Copy output exists: {output}; remove or rename it before retrying') from None
+                        if not args.cut_mask:
+                            raise FileExistsError(f'Copy output exists: {output}; remove or rename it before retrying') from None
+                        os.replace(tmp, output)
+                        print(f'INFO {path.name}: Replaced existing cut mask {output.name}')
                 else:
                     current_stat = path.stat()
                     if (not os.path.samestat(input_stat, current_stat) or
@@ -3168,12 +4309,25 @@ def cli(argv=None):
                     report_base.with_name(report_base.stem + '-report.json').write_text(
                         json.dumps(report, indent=2, default=str) + '\n')
             finally:Path(tmp).unlink(missing_ok=True)
-            for stage in report['stages']:
+            display_stages = report['stages'][-1:] if steps == ['all'] else report['stages']
+            for stage in display_stages:
                 details = stage.get('details', {})
                 if joined_sets := details.get('separated_rim_sets'):
                     joined = 'one set' if joined_sets == 1 else f'{joined_sets} sets'
+                    groups = details.get('separated_rim_stickers', ())
+                    affected = ', '.join(sticker_subject(group) for group in groups)
+                    suffix = f' ({affected})' if affected else ''
                     print(f'INFO {path.name}: found {details["sticker_count"]} stickers, '
-                          f'separated {joined} of touching rims')
+                          f'separated {joined} of touching rims{suffix}')
+                if joins := details.get('dark_outline_splits'):
+                    groups = ', '.join(sticker_subject(group) for group in joins)
+                    print(f'INFO {path.name}: found {details["sticker_count"]} stickers, '
+                          f'separated touching printed outlines ({groups})')
+                if debris := details.get('detached_debris_components_removed'):
+                    subject = sticker_subject(details['detached_debris_near_stickers'])
+                    location = f' near {subject}' if subject else ''
+                    fragments = 'fragment' if debris == 1 else 'fragments'
+                    print(f'INFO {path.name}: removed {debris} detached debris {fragments}{location}')
                 review = details.get('review_note')
                 if review is None and args.verbose:
                     review = cleanup_review(details, minimum_pixels=1)
@@ -3186,6 +4340,10 @@ def cli(argv=None):
                 success += f' — {step}, output {output.name}'
                 if not copy_output:
                     success += f', backup {backup.name}'
+            if args.debug:
+                methods = debug_sticker_methods(report)
+                if methods:
+                    success += f' — {methods}'
             print(success)
         except Exception as e:
             failures+=1

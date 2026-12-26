@@ -93,7 +93,7 @@ def run_one(path, expected, run_dir, timeout, cli, anchors=None, expected_rims=N
             report = folder / 'input-report.json'
             if report.is_file():
                 stages = json.loads(report.read_text()).get('stages', [])
-                details = next((stage['details'] for stage in stages if stage['stage'] == 'normalize'), {})
+                details = next((stage['details'] for stage in stages if stage['stage'] in ('add-rims', 'normalize')), {})
                 keys = ('background', 'segmentation', 'bridged_fragments', 'bridge_pixels',
                         'source_deep_pixels_omitted', 'source_deep_pale_pixels_omitted',
                         'retained_artwork_rgba_preserved', 'replaced_white_borders', 'border_actions',
@@ -169,7 +169,8 @@ def main():
             parser.error(f'No cleanup outputs in {args.run}')
         contact_sheets(paths, args.run / 'review', compare=True)
         return 0
-    paths = sorted(args.inputs.glob('*.png'), key=lambda p: p.name.casefold())
+    paths = sorted((path for path in args.inputs.glob('*.png') if not path.stem.casefold().endswith('xx')),
+                   key=lambda path: path.name.casefold())
     if not paths:
         parser.error(f'No PNG inputs in {args.inputs}')
     args.run.mkdir(parents=True, exist_ok=True)

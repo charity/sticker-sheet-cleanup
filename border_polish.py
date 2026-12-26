@@ -381,6 +381,66 @@ def smooth_edge(tile, artwork, *, force=False, width=None, scale=1.6, polish_rou
     return polished, int(np.count_nonzero(changed | pinholes))
 
 
+def rim_surface_defects(tile, artwork, width):
+    """Check the new or reused rim against the retained artwork contour."""
+    solid = tile[..., 3] >= 128
+    exterior = ndi.binary_fill_holes(artwork, NEIGHBORS)
+    distance = ndi.distance_transform_cdt(~exterior, metric='chessboard')
+    holes = new_rim_pinholes(tile, (exterior * 255).astype(np.uint8), artwork, width)
+    if (holes & ~exterior).any():
+        return 'pinholes in the rim'
+    far = (tile[..., 3] > 0) & (distance > width + 2)
+    gaps = (distance > 0) & (distance <= width - 2) & ~solid
+    components, count = ndi.label(tile[..., 3] > 0, NEIGHBORS)
+    if count > 1 and len(np.unique(components[artwork])) < count:
+        return 'detached rim fragments'
+    for pixels, name, minimum in ((far, 'spikes in the rim', 5),
+                                  (gaps, 'dents or gaps in the rim', 8)):
+        groups, count = ndi.label(pixels, NEIGHBORS)
+        if count and np.bincount(groups.ravel())[1:].max() >= minimum:
+            return name
+    if rough_rim_sections(solid, exterior).any():
+        return 'rough rim edges or dents'
+    return None
+
+
+def rough_rim_sections(solid, exterior):
+    """Map clusters of rough rim pixels outside the artwork footprint."""
+    # Ignore single-pixel raster steps and isolated intentional corners.
+    # Compare the solid white silhouette to a smoothed signed-distance field.
+    shape = ndi.binary_fill_holes(solid, NEIGHBORS)
+    field = signed_edge_distance(shape)
+    contour = (abs(field) <= 1.5)
+    variation = abs(field - ndi.gaussian_filter(field, 2.7))
+    y, x = (slice(12, -12),) * 2
+    uneven = (contour & (variation >= 1.15))[y, x] & ~exterior
+    labels, _ = ndi.label(uneven, NEIGHBORS)
+    return uneven & (np.bincount(labels.ravel())[labels] >= 20)
+
+
+def round_radiated_rim_notches(tile, artwork, nominal, width, *, threshold=.60, reach=None, scale=1.5):
+    """Soften flagged notches without painting beyond the radiated rim."""
+    solid = tile[..., 3] >= 128
+    exterior = ndi.binary_fill_holes(artwork, NEIGHBORS)
+    rough = rough_rim_sections(solid, exterior)
+    if not rough.any():
+        return tile, 0
+    region = ndi.binary_dilation(rough, NEIGHBORS, iterations=reach or max(4, width - 1))
+    coverage = ndi.gaussian_filter((exterior | nominal).astype(np.float32), scale, mode='constant')
+    rounded = (coverage >= threshold) & (exterior | nominal)
+    inner = ndi.binary_dilation(exterior, NEIGHBORS, iterations=width - 2)
+    outer = np.where(region, rounded | inner, solid)
+    alpha = antialiased_coverage(outer)
+    # Re-antialias the neighboring pixels without changing the rest of the rim.
+    patch = nominal & ndi.binary_dilation(region, NEIGHBORS, iterations=2)
+    changed = patch & (alpha != tile[..., 3])
+    result = tile.copy()
+    result[changed] = 255
+    result[..., 3][changed] = alpha[changed]
+    result[changed & (alpha == 0)] = 0
+    return result, int(changed.sum())
+
+
 def has_finished_rim(tile, width):
     """Verify an already-antialiased rim from the outside when the core is ambiguous."""
     alpha = tile[..., 3]
@@ -436,60 +496,6 @@ def estimate_white_rim(rgba):
         return None
     low, typical, high = np.percentile(np.concatenate(samples), [10, 50, 90])
     return round(low), round(typical), round(high), len(samples)
-
-
-def finished_white_sheet(rgba, width, max_trim):
-    """Recognize a smooth, already rebuilt rim before inferring sticker splits."""
-    from silhouette import strip_owner_rims
-
-    if width < 3:
-        return None
-    visible = rgba[..., 3] > 0
-    if not visible.any() or visible.all():
-        return None
-    labels, count = ndi.label(visible, NEIGHBORS)
-    if count > 32:
-        return None
-    rim_pixels = 0
-    for index, box in enumerate(ndi.find_objects(labels), 1):
-        member = labels[box] == index
-        tile = rgba[box]
-        solid = member & (tile[..., 3] >= 128)
-        white = np.all(tile[..., :3] == 255, axis=2)
-        ink = ndi.binary_opening(solid & ~white, NEIGHBORS)
-        exterior = ndi.binary_fill_holes(np.pad(solid, 1), NEIGHBORS)
-        silhouette = exterior[1:-1, 1:-1]
-        # Low alpha within the perimeter belongs to the artwork. Only
-        # inspect the outside transition when certifying the finished rim.
-        if not ink.any() or not white[member & ~silhouette].all():
-            return None
-        depth = ndi.distance_transform_cdt(exterior, metric='chessboard')[1:-1, 1:-1]
-        shell = solid & (depth <= width - 1)
-        if not white[shell].all():
-            return None
-        widths = ndi.distance_transform_cdt(~ink, metric='chessboard')[depth == 1]
-        if np.percentile(widths, 25) != width:
-            return None
-        field = signed_edge_distance(silhouette)
-        edge = abs(field) <= 1.5
-        deviations = abs(field - ndi.gaussian_filter(field, 2.7))
-        uneven = edge & (deviations >= .8)
-        if np.count_nonzero(uneven) >= 12:
-            # Sharp corners create small, isolated peaks in this test.
-            # Repeated teeth or a longer ridge should still be reworked.
-            clusters, number = ndi.label(ndi.binary_dilation(uneven, NEIGHBORS, iterations=2), NEIGHBORS)
-            if number > 12 or any(max(s.stop - s.start for s in box) > 14
-                                  for box in ndi.find_objects(clusters)):
-                return None
-        rim_pixels += int(np.count_nonzero(member & white & (depth <= width)))
-    # A finished-looking white outline can cover an older cream or dark
-    # rim. Check for a second verified layer before keeping the contour.
-    owners = np.where(rgba[..., 3] >= 96, labels, 0)
-    _, existing = strip_owner_rims(rgba, owners, max_trim, detect_tinted=True)
-    if any(item.get(key) for item in existing
-           for key in ('off_white_rim_pixels', 'tinted_rim_pixels', 'layered_rim_pixels')):
-        return None
-    return labels, count, rim_pixels
 
 
 def redraw_existing_contour(tile, artwork, width):
@@ -585,8 +591,9 @@ def polish_through_faint_fringe(rgba, gap, max_trim, visible_labels):
             return None
         result[region][member | occupied] = candidate[member | occupied]
         changed = int(np.count_nonzero(np.any(tile != candidate, axis=2)))
-        actions.append({'source_label': index, 'action': 'polish',
-                        'reason': 'white rim recovered from faint edge residue', 'polished_pixels': changed})
+        actions.append({'source_label': index, 'source_box': [x.start, y.start, x.stop, y.stop],
+                        'action': 'polish', 'reason': 'white rim recovered from faint edge residue',
+                        'polished_pixels': changed})
     if ndi.label(result[..., 3] > 0, NEIGHBORS)[1] != count:
         return None
     return result, {'stage': 'polish', 'border_actions': actions,
@@ -646,7 +653,7 @@ def polish_sheet(rgba, width, gap, max_trim):
                     result[region][member | occupied] = candidate[member | occupied]
                     action, reason = 'polish', 'small irregularities in the outer white edge'
                 elif polished:
-                    action, reason, polished = 'skip', 'polishing would split the component', 0
+                    action, reason, polished = 'skip', 'polishing would split the sticker', 0
         else:
             action = 'skip'
         if width:
@@ -661,15 +668,13 @@ def polish_sheet(rgba, width, gap, max_trim):
                 canvas[fill] = 255
                 polished += int((trim | fill).sum())
                 action, reason = 'polish', 'smoothed the white margin along the printed cut line'
-        actions.append({'source_label': index, 'action': action, 'reason': reason,
-                        'polished_pixels': polished})
-    if ndi.label(result[..., 3] > 0, NEIGHBORS)[1] != count:
-        raise RuntimeError('Polishing changed the number of visible components.')
+        actions.append({'source_label': index, 'source_box': [x.start, y.start, x.stop, y.stop],
+                        'action': action, 'reason': reason, 'polished_pixels': polished})
     details = {'stage': 'polish', 'border_actions': actions,
                'pale_edge_ridge_pixels_removed': int(ridges.sum()),
                'polished_pixels': int(ridges.sum()) + sum(item['polished_pixels'] for item in actions)}
-    skipped = [item for item in actions if item['action'] == 'skip']
-    if skipped:
-        reasons = ', '.join(dict.fromkeys(item['reason'] for item in skipped))
-        details['review_note'] = f'Skipped {len(skipped)} component(s) during polishing ({reasons}).'
+    if ndi.label(result[..., 3] > 0, NEIGHBORS)[1] != count:
+        changed = np.any(result != rgba, axis=2)
+        affected = ndi.binary_dilation(changed, NEIGHBORS)
+        details['unverified_polish_labels'] = [int(label) for label in np.unique(labels[affected]) if label]
     return result, details

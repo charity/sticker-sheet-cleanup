@@ -14,15 +14,16 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
 
-from border_polish import antialiased_coverage, new_rim_pinholes
+from border_polish import antialiased_coverage, new_rim_pinholes, rim_surface_defects
 from regression import measure
 from sheet_cleanup import (arrange, cleanup_review, cleanup_stamp, execute_pipeline, number_sticker_boxes,
-                           print_numbered_layout, run_planned_cleanup, run_stage)
+                           print_numbered_layout, run_planned_cleanup, run_stage, verify_stripped_artwork)
 from silhouette import (detached_contour_fringe, exterior_rim_only, find_silhouettes, grid_markers, perimeter_artwork, recover_curved_checkerboard_edges,
                         recover_straight_checkerboard_edges, remove_checkerboard_projections,
-                        shared_white_rims, split_baked_dark_gutters, split_translucent_rim_join,
+                        separation_details, shared_white_rims, split_baked_dark_gutters, split_pale_joins,
+                        split_translucent_rim_join,
                         strip_neutral_rim_from_tinted_paper, strip_patchy_panel_rim, strip_uneven_white_rim,
-                        strip_owner_rims, strip_partial_pale_rim, strip_uniform_alpha_rim,
+                        strip_owner_rims, strip_partial_pale_rim, strip_rim_from_cream_panel, strip_uniform_alpha_rim,
                         stripped_rim_residue, trim_joined_rim_residue, unverified_deep_cut)
 
 CLI = Path(__file__).with_name('sheet_cleanup.py')
@@ -84,6 +85,68 @@ class CleanupTests(unittest.TestCase):
                 self.geometry(output, 3, border=4)
                 data = np.asarray(Image.open(output).convert('RGBA'))
                 self.assertEqual(np.count_nonzero(np.all(data == IVORY, axis=-1)), 3 * 54 * 24)
+
+    def test_checkerboard_sheet_keeps_wide_printed_banner_in_one_piece(self):
+        name = 'meats agreeable 7 3.png'
+        source = self.root / name
+        source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+        self.cli('--copy', '--debug', source)
+        output = source.with_stem(source.stem + '-clean')
+        self.geometry(output, 7, border=4)
+        self.assertGreaterEqual(measure(output, 7)['gap'], 5)
+        report = json.loads(source.with_stem(source.stem + '-report').with_suffix('.json').read_text())
+        background, strip, layout, finish = (stage['details'] for stage in report['stages'])
+        self.assertEqual(background['background'], 'pale_checkerboard')
+        self.assertEqual(background['sticker_count'], 7)
+        self.assertFalse(strip['separation_seam_pixels'])
+        banners = [entry for entry in layout['placements']
+                   if entry['source_box'][2] - entry['source_box'][0] > 1000]
+        self.assertEqual(len(banners), 1)
+        self.assertTrue(finish['retained_artwork_rgba_preserved'])
+
+    def test_mixed_white_and_cream_rims_clear_to_the_print(self):
+        fixtures = CLI.parent / 'regression-inputs'
+        cases = (
+            ('meats agreeable 7 2-orig.png', ((480, 495), (500, 493)),
+             ((480, 485), (485, 454), (540, 300))),
+            ('meats agreeable 7 5-orig.png', ((660, 391), (900, 393)),
+             ((660, 383), (1149, 193), (950, 200))),
+        )
+        for name, collar, artwork in cases:
+            with self.subTest(name=name):
+                with Image.open(fixtures / name) as original:
+                    transparent, _ = run_stage(original, 'make-transparent')
+                    bare, details = run_stage(transparent, 'strip-rims', expects=7)
+                self.assertEqual(details['sticker_count'], 7)
+                for point in collar:
+                    self.assertEqual(transparent.getpixel(point)[3], 255, point)
+                    self.assertEqual(bare.getpixel(point), (0, 0, 0, 0), point)
+                for point in artwork:
+                    self.assertEqual(bare.getpixel(point), transparent.getpixel(point), point)
+                    self.assertEqual(bare.getpixel(point)[3], 255, point)
+                laid_out, _ = run_stage(bare, 'layout', expects=7)
+                rimmed, _ = run_stage(laid_out, 'add-rims', expects=7, artwork_verified=True)
+                output = self.root / name
+                rimmed.save(output)
+                self.geometry(output, 7, border=4)
+
+    def test_checkerboard_preserves_neutral_paper_at_sticker_edges(self):
+        fixture = CLI.parent / 'regression-inputs' / 'meats blessed are 8 4-orig.png'
+        with Image.open(fixture) as original:
+            transparent, background = run_stage(original, 'make-transparent')
+            bare, details = run_stage(transparent, 'strip-rims', expects=8)
+            rgba = original.convert('RGBA')
+        self.assertEqual(background['background'], 'pale_checkerboard')
+        self.assertEqual(details['sticker_count'], 8)
+        for point in ((50, 180), (92, 70), (412, 560), (831, 650), (1255, 400)):
+            self.assertEqual(bare.getpixel(point), rgba.getpixel(point), point)
+        for point in ((40, 180), (400, 560), (822, 650), (1240, 400)):
+            self.assertEqual(bare.getpixel(point), (0, 0, 0, 0), point)
+        laid_out, _ = run_stage(bare, 'layout', expects=8)
+        rimmed, _ = run_stage(laid_out, 'add-rims', expects=8, artwork_verified=True)
+        output = self.root / 'blessed-clean.png'
+        rimmed.save(output)
+        self.geometry(output, 8, border=4)
 
     def test_pale_checkerboard_keeps_cream_panels_and_their_ink(self):
         source = self.root / 'pale-checker.png'
@@ -152,12 +215,12 @@ class CleanupTests(unittest.TestCase):
             return strip_owner_rims(rgba, *args, **kwargs)
 
         def render(rgba, *args, **kwargs):
-            check_background(rgba, 'render new rims')
+            check_background(rgba, 'layout bare artwork' if kwargs.get('artwork_only') else 'render new rims')
             return arrange(rgba, *args, **kwargs)
 
         with patch('silhouette.strip_owner_rims', side_effect=strip), patch('sheet_cleanup.arrange', side_effect=render):
             result, _ = execute_pipeline(image, ['all'], 5, 5, 24, None, lambda _: None)
-        self.assertEqual(checkpoints, ['strip old rims', 'render new rims'])
+        self.assertEqual(checkpoints, ['strip old rims', 'layout bare artwork', 'render new rims'])
         self.assertEqual(ndi.label(np.asarray(result)[..., 3] > 0, np.ones((3, 3)))[1], 2)
 
     def test_checker_projection_requires_both_shades_and_keeps_printed_paper(self):
@@ -267,7 +330,8 @@ class CleanupTests(unittest.TestCase):
             _, changed = execute_pipeline(edited, ['all'], 5, 5, 24, None, lambda _: None)
             _, resized_rim = execute_pipeline(result, ['all'], 6, 5, 24, None, lambda _: None)
         for report in (changed, resized_rim):
-            self.assertEqual(report['stages'][0]['stage'], 'background')
+            self.assertEqual([stage['stage'] for stage in report['stages']],
+                             ['make-transparent', 'strip-rims', 'layout', 'add-rims'])
 
     def test_full_cleanup_rechecks_an_older_stamp_with_a_border_tab(self):
         image = Image.new('RGBA', (476, 272))
@@ -349,6 +413,8 @@ class CleanupTests(unittest.TestCase):
         self.draw_sheet(source)
         original = source.read_bytes()
         preview = self.cli('--plan', source).stdout
+        self.assertEqual(self.cli('plan', source).stdout, preview)
+        self.assertEqual(self.cli(source, 'plan').stdout, preview)
         flags = ('--make-transparent', '--strip-rims', '--layout', '--add-rims')
         executable = Path(sys.executable)
         prefix = shlex.quote(str(executable.relative_to(Path.cwd()) if executable.is_relative_to(Path.cwd())
@@ -364,6 +430,7 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(working_copy.is_file())
         self.assertEqual(source.read_bytes(), original)
         reference = self.cli('--plan').stdout
+        self.assertEqual(self.cli('plan').stdout, reference)
         self.assertIn('sheet.png', reference)
         self.assertIn('--add-rims', reference)
         self.assertIn('Sticker layout', preview)
@@ -397,6 +464,47 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(np.all(finished[~bare_pixels & (finished[..., 3] > 0), :3] == 255))
         self.assertIn('unchanged', self.cli('--add-rims', *flags, path).stdout)
 
+    def test_cut_mask_inputs_are_skipped_in_batches_and_plans(self):
+        mask = self.root / 'sheet-cut-mask.png'
+        mask.write_bytes(b'cut mask preview')
+        sheet = self.root / 'sheet.png'
+        self.draw_sheet(sheet)
+        result = self.cli('--copy', self.root)
+        self.assertIn('INFO sheet-cut-mask.png: skipping cut mask', result.stdout)
+        self.assertTrue(sheet.with_stem('sheet-clean').is_file())
+        self.assertFalse(mask.with_stem('sheet-cut-mask-clean').exists())
+        plan = self.cli('--plan', mask)
+        self.assertEqual(plan.stdout, 'INFO sheet-cut-mask.png: skipping cut mask\n')
+        self.assertEqual(mask.read_bytes(), b'cut mask preview')
+
+    def test_sticker_limits_strip_polish_and_cleanup_to_the_selected_sticker(self):
+        for stage in ('strip-rims', 'polish', 'cleanup'):
+            with self.subTest(stage=stage):
+                image = Image.new('RGBA', (420, 200))
+                draw = ImageDraw.Draw(image)
+                for x in (35, 235):
+                    if stage != 'cleanup':
+                        draw.rectangle((x - 5, 45, x + 153, 152), fill='white')
+                    draw.rectangle((x, 50, x + 148, 147), fill='#355682')
+                    if stage == 'cleanup':
+                        draw.rectangle((x + 15, 47, x + 34, 49), fill=(230, 230, 235, 220))
+                        draw.rectangle((x + 45, 40, x + 49, 41), fill='white')
+                    if stage == 'polish':
+                        for xx in range(x + 17, x + 128, 4):
+                            draw.line((xx, 42, xx, 46), fill='white')
+                        draw.point((x + 55, 47), fill=(0, 0, 0, 0))
+                source = self.root / f'{stage}.png'
+                image.save(source)
+                flags = ('--' + stage, '--sticker', 2, '--grid', '1x2', '--expects', 2)
+                self.assertIn('--sticker 2', self.cli(*flags, '--plan', source).stdout)
+                self.cli(*flags, '--copy', source)
+                with Image.open(source.with_stem(source.stem + '-clean')) as edited:
+                    result = np.asarray(edited)
+                original = np.asarray(image)
+                np.testing.assert_array_equal(result[:, :210], original[:, :210])
+                self.assertFalse(np.array_equal(result[:, 210:], original[:, 210:]))
+                np.testing.assert_array_equal(result[55:145, 240:380], original[55:145, 240:380])
+
     def test_add_rims_accepts_one_numbered_sticker_and_keeps_the_rest_unchanged(self):
         image = Image.new('RGBA', (360, 225))
         draw = ImageDraw.Draw(image)
@@ -427,6 +535,27 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue((after[added, :3] == 255).all())
         self.assertIn('unchanged', self.cli(*flags, source).stdout)
 
+    def test_border_width_with_sticker_runs_only_the_border_stage(self):
+        image = Image.new('RGBA', (300, 200))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((35, 40, 110, 160), fill='#112c75')
+        draw.rectangle((145, 40, 260, 160), fill='#9a2c41')
+        source = self.root / 'selected-border.png'
+        image.save(source)
+        plan = self.cli('--border=3', '--sticker', 2, '--plan', source)
+        self.assertIn('--sticker 2 --border 3', plan.stdout)
+        self.cli('--border', 3, '--sticker', 2, '--debug', source)
+        report = json.loads(source.with_name('selected-border-report.json').read_text())
+        self.assertEqual([stage['stage'] for stage in report['stages']], ['border'])
+        self.assertEqual(report['stages'][0]['details']['rimmed_sticker'], 2)
+        with Image.open(source) as finished:
+            after = np.asarray(finished)
+            before = np.asarray(image)
+            np.testing.assert_array_equal(after[:, :130], before[:, :130])
+            np.testing.assert_array_equal(after[before[..., 3] > 0], before[before[..., 3] > 0])
+            self.assertEqual(after[100, 142].tolist(), [255, 255, 255, 255])
+            self.assertEqual(after[100, 141].tolist(), [0, 0, 0, 0])
+
     def test_selected_rim_warns_but_saves_when_it_touches_a_neighbor(self):
         image = Image.new('RGBA', (300, 200))
         draw = ImageDraw.Draw(image)
@@ -436,7 +565,7 @@ class CleanupTests(unittest.TestCase):
         image.save(source)
         flags = ('--add-rims', '--sticker', 1, '--border', 5, '--gap', 5, '--expects', 2)
         result = self.cli(*flags, source)
-        self.assertIn('leave less than 5px of transparent clearance', result.stderr)
+        self.assertIn('New rims on stickers 1 and 2 touch, overlap, or leave less than 5px', result.stderr)
         original = np.asarray(image)
         with Image.open(source) as result:
             finished = np.asarray(result)
@@ -468,6 +597,16 @@ class CleanupTests(unittest.TestCase):
             data = np.asarray(result)
         labels, _ = ndi.label(data[..., 3] > 0)
         self.assertEqual(len(np.unique(labels[np.all(data == 255, axis=2)])), 1)
+
+        both = self.root / 'layout-rim-range.png'
+        image.save(both)
+        flags = ('--layout', '--add-rims', '--sticker', '1-2', '--debug')
+        preview = self.cli(*flags, '--plan', both).stdout
+        self.assertIn('Output canvas', preview)
+        self.assertIn('--sticker 1-2', preview)
+        self.cli(*flags, both)
+        report = json.loads(both.with_stem(both.stem + '-report').with_suffix('.json').read_text())
+        self.assertEqual(report['stages'][-1]['details']['rimmed_stickers'], [1, 2])
 
         plan = self.cli('--add-rims', '--layout', '--plan', source)
         self.assertIn('--layout --add-rims', plan.stdout)
@@ -670,6 +809,50 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(int(np.ptp(edge)), 0)
         self.assertLessEqual(abs(int(edge[0]) - 211), 1)
 
+    def test_strip_rims_samples_inside_a_matted_white_edge(self):
+        image = Image.new('RGBA', (350, 290))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((45, 45, 305, 235), fill='white')
+        draw.rectangle((45, 45, 305, 158), fill='#134994')
+        draw.rectangle((128, 180, 185, 202), fill='#202020')
+        artwork = np.asarray(image)
+        distance = ndi.distance_transform_edt(artwork[..., 3] == 0)
+        sheet = artwork.copy()
+        sheet[(distance > 0) & (distance <= 11)] = 255
+        member = sheet[..., 3] > 0
+        depth = ndi.distance_transform_edt(np.pad(member, 1))[1:-1, 1:-1]
+        sheet[depth == 1] = (232, 236, 239, 160)
+        sheet[(depth == 1) & (np.arange(image.width) % 19 == 0)] = (203, 212, 235, 145)
+
+        stripped, details = run_stage(Image.fromarray(sheet), 'strip-rims', expects=1)
+        np.testing.assert_array_equal(np.asarray(stripped), artwork)
+        self.assertEqual([(trim['method'], trim['sampled_width_px'])
+                          for trim in details['sampled_paper_rim_trims']],
+                         [('extrapolate over white', 11)])
+
+    def test_strip_keeps_white_paper_behind_edge_aligned_square_print(self):
+        image = Image.new('RGBA', (530, 260))
+        draw = ImageDraw.Draw(image)
+        for left, bottom in ((36, 203), (292, 220)):
+            draw.rectangle((left, 50, left + 190, bottom), fill=(248, 248, 248, 254))
+            draw.rectangle((left, 50, left + 190, 168), fill=(21, 60, 104, 254))
+            for x in range(left + 18, left + 160, 23):
+                draw.rectangle((x, 193, x + 7, 201), fill=(9, 9, 9, 254))
+        artwork = np.asarray(image)
+        depth = ndi.distance_transform_edt(artwork[..., 3] == 0)
+        sheet = artwork.copy()
+        sheet[(depth > 0) & (depth <= 3)] = (255, 255, 255, 240)
+        paper = artwork[194:204, 36:227, 0] == 248
+        sheet[194:204, 36:227, 3][paper] = 255
+
+        result, details = run_stage(Image.fromarray(sheet), 'strip-rims', expects=2)
+        pixels = np.asarray(result)
+        self.assertGreater(details['restored_edge_print_backing_pixels'], 0)
+        np.testing.assert_array_equal(pixels[194:204, 40:223, :3], artwork[194:204, 40:223, :3])
+        self.assertTrue((pixels[202:204, 40:223, 3] > 0).all())
+        self.assertFalse(pixels[204:209, 40:223].any())
+        np.testing.assert_array_equal(pixels[:, 270:], artwork[:, 270:])
+
     def test_printed_keyline_colors_one_sticker_or_the_whole_sheet(self):
         image = Image.new('RGBA', (360, 220))
         draw = ImageDraw.Draw(image)
@@ -774,7 +957,11 @@ class CleanupTests(unittest.TestCase):
                 self.assertIn(mask_path.name, preview.stdout)
                 self.assertFalse((self.root / '.originals').exists())
                 self.assertEqual(source.read_bytes(), original)
-                self.assertNotEqual(self.cli('--cut-mask', *flags, source, ok=False).returncode, 0)
+                Image.new('L', image.size).save(mask_path)
+                replaced = self.cli('--cut-mask', *flags, source)
+                self.assertIn(f'INFO {source.name}: Replaced existing cut mask {mask_path.name}', replaced.stdout)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertFalse((self.root / '.originals').exists())
 
                 self.cli(*(flags or ('--strip-rims',)), '--copy', source)
                 with Image.open(source.with_name(f'{name}-clean.png')) as cut:
@@ -784,6 +971,77 @@ class CleanupTests(unittest.TestCase):
                     self.assertEqual(mask.size, image.size)
                     np.testing.assert_array_equal(np.asarray(mask), removed.astype(np.uint8) * 255)
                 self.assertTrue(removed.any())
+
+    def test_selects_sticker_lists_and_ranges_across_edit_stages(self):
+        for flags in (('--strip-rims',), ('--polish',), ('--cleanup',),
+                      ('--border', '5'), ('--add-rims',), ('--keyline', '2'),
+                      ('--cut', '2')):
+            with self.subTest(flags=flags):
+                image = Image.new('RGBA', (600, 180))
+                draw = ImageDraw.Draw(image)
+                for x in (25, 165, 305, 445):
+                    if flags[0] in ('--strip-rims', '--polish', '--keyline'):
+                        draw.rectangle((x - 5, 35, x + 105, 135), fill='white')
+                    draw.rectangle((x, 40, x + 100, 130), fill='#355682')
+                    if flags[0] == '--cleanup':
+                        draw.rectangle((x + 15, 37, x + 34, 39), fill=(230, 230, 235, 220))
+                    if flags[0] == '--polish':
+                        for xx in range(x + 17, x + 85, 4):
+                            draw.line((xx, 32, xx, 36), fill='white')
+                source = self.root / f'{flags[0][2:]}.png'
+                image.save(source)
+                original = np.asarray(image)
+                options = (*flags, '--sticker', '1,3-4', '--sticker', '4')
+                self.assertIn('--sticker 1,3-4', self.cli(*options, '--plan', source).stdout)
+                self.cli(*options, '--copy', source)
+                with Image.open(source.with_stem(source.stem + '-clean')) as edited:
+                    output = np.asarray(edited)
+                for number, start in enumerate(range(0, 560, 140), 1):
+                    region = np.s_[:, start:start + 140]
+                    self.assertEqual(np.array_equal(output[region], original[region]), number == 2)
+                self.assertIn('Sticker 5 was requested',
+                              self.cli(*flags, '--sticker', '3-100000000000000000000', source, ok=False).stderr)
+
+    def test_cut_mask_supports_range_and_group_widths(self):
+        image = Image.new('RGBA', (540, 180))
+        draw = ImageDraw.Draw(image)
+        for x in (20, 150, 280, 410):
+            draw.rectangle((x, 40, x + 90, 130), fill='#355682')
+        source = self.root / 'grouped.png'
+        image.save(source)
+        flags = ('--sticker', '1-2', '--cut', '3', '--sticker', '4', '--cut', '5')
+        self.cli(*flags, '--cut-mask', source)
+        with Image.open(source.with_stem('grouped-cut-mask')) as preview:
+            mask = np.asarray(preview) > 0
+        self.assertTrue(mask[80, 20:23].all())
+        self.assertFalse(mask[80, 23])
+        self.assertTrue(mask[80, 150:153].all())
+        self.assertFalse(mask[80, 280:371].any())
+        self.assertTrue(mask[80, 410:415].all())
+        self.assertFalse(mask[80, 415])
+        with Image.open(source) as unchanged:
+            np.testing.assert_array_equal(unchanged, image)
+        self.cli(*flags, '--sticker', '2', '--cut', '4', source, ok=False)
+        for invalid in ('0', '4-2', '2,,3'):
+            self.assertNotEqual(self.cli('--cut', 1, '--sticker', invalid, source, ok=False).returncode, 0)
+
+    def test_cleans_a_tinted_scrap_hanging_from_a_thin_white_stem(self):
+        rgba = np.zeros((190, 240, 4), dtype=np.uint8)
+        rgba[25:120, 28:212] = (11, 90, 174, 255)
+        # The second accent is opaque print extending directly from the body.
+        rgba[120:128, 62:66] = (11, 90, 174, 255)
+        rgba[120:132, 114:117] = 255
+        rgba[132, 105:135] = (238, 235, 225, 100)
+        rgba[132, 121:130] = (75, 66, 30, 255)
+        rgba[133:138, 115:125] = (218, 214, 205, 100)
+        for stage in ('cleanup', 'strip-rims'):
+            with self.subTest(stage=stage):
+                image, details = run_stage(Image.fromarray(rgba), stage)
+                output = np.asarray(image)
+                self.assertFalse(output[120:138, 105:135, 3].any())
+                np.testing.assert_array_equal(output[:120], rgba[:120])
+                np.testing.assert_array_equal(output[120:128, 62:66], rgba[120:128, 62:66])
+                self.assertGreater(details['attached_rim_trace_pixels_removed'], 0)
 
     def test_numbered_manual_cuts_preview_and_use_individual_widths(self):
         image = Image.new('RGBA', (300, 180))
@@ -865,7 +1123,7 @@ class CleanupTests(unittest.TestCase):
         self.draw_sheet(source)
         for flags, stage, width in (
                 (('--border',), 'border', 5),
-                (('--border=4',), 'normalize', 4),
+                (('--border=4',), 'add-rims', 4),
                 (('--step', 'border', '--border', '7'), 'border', 7),
                 (('--border', '7', '--border-only'), 'border', 7)):
             with self.subTest(flags=flags):
@@ -893,6 +1151,11 @@ class CleanupTests(unittest.TestCase):
                 self.assertIn('3 rows of 2 stickers', output)
                 self.assertIn('3 in the top row, 4 in the middle, 3 in the bottom', output)
                 self.assertNotIn('--revert', output)
+        split = self.cli('sheet.png', '--split', '--help').stdout
+        self.assertIn('cleanup "sheet.png" --split --plan', split)
+        self.assertIn('cleanup "sheet.png" --split --grid 2x4 --expects 8 --gap 5 --copy', split)
+        self.assertIn('--force permits cuts through printed pixels', split)
+        self.assertIn('--step separate is equivalent to --split', split)
         options = self.cli('--revert', '--strip-only', '--help').stdout
         self.assertIn('--revert [N]', options)
         self.assertIn('--strip', options)
@@ -1129,7 +1392,8 @@ class CleanupTests(unittest.TestCase):
         image.save(source)
         before = np.array(image)
 
-        self.cli('--polish', '--copy', '--debug', source)
+        polish = self.cli('--polish', '--copy', '--debug', source)
+        self.assertIn('Skipped sticker 3 (visible exterior line or shadow)', polish.stderr)
         polished_path = source.with_name('borders-clean.png')
         with Image.open(polished_path) as polished:
             actual = np.asarray(polished)
@@ -1146,7 +1410,7 @@ class CleanupTests(unittest.TestCase):
         self.cli('--copy', '--debug', source)
         details = json.loads(source.with_name('borders-report.json').read_text())['stages'][-1]['details']
         self.assertCountEqual([entry['action'] for entry in details['border_actions']],
-                              ['keep', 'polish', 'redraw'])
+                              ['redraw', 'redraw', 'redraw'])
         self.geometry(polished_path, 3)
         with Image.open(polished_path) as cleaned:
             actual = np.asarray(cleaned)
@@ -1417,6 +1681,28 @@ class CleanupTests(unittest.TestCase):
         rgba[10:19, 79:110] = (248, 242, 233, 253)
         self.assertIs(strip_uniform_alpha_rim(rgba, sticker, 24), sticker)
 
+    def test_strip_owner_rims_measures_around_a_verified_split(self):
+        outline = Image.new('L', (420, 360))
+        ImageDraw.Draw(outline).ellipse((8, 8, 406, 347), fill=255)
+        sticker = np.asarray(outline) > 0
+        depth = ndi.distance_transform_edt(sticker)
+        y, x = np.ogrid[:360, :420]
+        artwork = depth >= 10
+        colored_art = artwork & ((x < 227) | (y > 265))
+        # Separation has already exposed part of the blue edge.
+        seam = sticker & ~artwork & (y < 23) & (x >= 140) & (x < 203)
+        owner = sticker & ~seam
+        rgba = np.zeros((*sticker.shape, 4), dtype=np.uint8)
+        rgba[owner] = (253, 253, 253, 253)
+        rgba[owner & ~artwork & (depth > 2), :3] = (239, 239, 239)
+        rgba[artwork] = (248, 242, 233, 253)
+        rgba[colored_art] = (11, 90, 174, 253)
+
+        self.assertIs(strip_uniform_alpha_rim(rgba, owner, 24), owner)
+        removed, _ = strip_owner_rims(rgba, owner.astype(int), 24, detect_tinted=True,
+                                      verified_seam=seam)
+        np.testing.assert_array_equal(owner & ~removed, artwork)
+
     def test_uniform_alpha_rim_follows_the_shade_change_around_an_ivory_oval(self):
         outline = Image.new('L', (320, 240))
         ImageDraw.Draw(outline).ellipse((20, 20, 300, 220), fill=255)
@@ -1589,12 +1875,14 @@ class CleanupTests(unittest.TestCase):
         with Image.open(source) as cleaned:
             pixels = np.array(cleaned)
         self.assertFalse(pixels[150, 221:274, 3].any())
-        self.assertEqual(pixels[65, 136, :3].tolist(), [255, 255, 255])
+        # Radiate builds the requested 5px rim from the y=71 artwork edge.
+        np.testing.assert_array_equal(pixels[66:71, 136, :3], np.full((5, 3), 255))
+        self.assertEqual(pixels[65, 136, 3], 0)
         np.testing.assert_array_equal(pixels[104:134, 85:116], np.asarray(image)[104:134, 85:116])
         np.testing.assert_array_equal(pixels[194:202, 129:138, 3], np.asarray(image)[194:202, 129:138, 3])
         report = json.loads(source.with_name('translucent-join-report.json').read_text())
         actions = report['stages'][-1]['details']['border_actions']
-        self.assertTrue(all(action['reason'] == 'redrawn on existing thin die-cut contour' for action in actions))
+        self.assertTrue(all(action['action'] == 'redraw' for action in actions))
         self.assertIn('unchanged', self.cli(source).stdout)
 
     def test_keeps_original_openings_when_filling_new_rim_slits(self):
@@ -1673,7 +1961,7 @@ class CleanupTests(unittest.TestCase):
         image.save(original)
 
         run = self.cli('--copy', '--debug', original)
-        self.assertIn('trimmed an inferred cream halo', run.stderr)
+        self.assertIn('converted suspected non-white die-cut borders on stickers 1 and 2', run.stderr)
         output = original.with_name('baked-paper-clean.png')
         self.geometry(output, 2)
         with Image.open(output) as cleaned:
@@ -1681,7 +1969,9 @@ class CleanupTests(unittest.TestCase):
             np.testing.assert_array_equal(actual[66:265, 48:237, :3], np.asarray(image)[66:265, 48:237])
             self.assertEqual(actual[51, 80, 3], 0)
         report = json.loads(original.with_name('baked-paper-report.json').read_text())
-        self.assertTrue(all(rim.get('baked_paper_pixels') for rim in report['stages'][-1]['details']['replaced_white_borders']))
+        rims = report['stages'][-1]['details']['replaced_white_borders']
+        self.assertEqual(len(rims), 2)
+        self.assertTrue(all(rim.get('tinted_rim_pixels', 0) > 8_000 for rim in rims))
 
     def test_cleanup_only_removes_exterior_fringe(self):
         original = self.root / 'fringe.png'
@@ -1911,7 +2201,7 @@ class CleanupTests(unittest.TestCase):
         image.save(source)
 
         result = self.cli('--copy', source)
-        self.assertIn('non-white die-cut borders on 3 sticker(s)', result.stderr)
+        self.assertIn('non-white die-cut borders on stickers 1, 2 and 3', result.stderr)
         with Image.open(source.with_name('mixed-rims-clean.png')) as cleaned:
             before, after = np.asarray(image), np.asarray(cleaned)
             self.assertFalse(np.all(after == tint, axis=2).any())
@@ -2013,7 +2303,7 @@ class CleanupTests(unittest.TestCase):
         image.save(source)
 
         result = self.cli('--strip', source)
-        self.assertIn('non-white die-cut borders on 1 sticker(s)', result.stderr)
+        self.assertIn('non-white die-cut borders on sticker 1', result.stderr)
         with Image.open(source) as stripped:
             actual = np.array(stripped)
         expected = np.array(image)
@@ -2068,6 +2358,31 @@ class CleanupTests(unittest.TestCase):
             self.assertTrue(printed[0].any())
             rendered = cleaned[y:y + bottom - top, x:x + right - left]
             np.testing.assert_array_equal(rendered[printed], original[printed])
+
+    def test_bright_shared_rims_separate_three_near_white_stickers(self):
+        image = Image.new('RGBA', (440, 590))
+        draw = ImageDraw.Draw(image)
+        for top in (38, 208, 378):
+            draw.rounded_rectangle((58, top, 380, top + 158), radius=23, fill=(250, 249, 247, 255))
+            draw.rectangle((113, top + 2, 161, top + 19), fill='#1b4692')
+            draw.rectangle((225, top + 138, 292, top + 156), fill='#b90b42')
+        artwork = np.asarray(image)[..., 3] > 0
+        depth = ndi.distance_transform_edt(~artwork)
+        sheet = np.array(image)
+        sheet[(depth > 0) & (depth <= 8)] = 255
+        member = sheet[..., 3] > 0
+        original, count = ndi.label(member, np.ones((3, 3)))
+        self.assertEqual(count, 1)
+        distance = ndi.distance_transform_edt(member)
+
+        split, count = split_pale_joins(sheet, member, original, distance, count)
+        self.assertIsNotNone(split)
+        pieces, seam = split
+        self.assertEqual(count, 3)
+        self.assertEqual(ndi.label(pieces, np.ones((3, 3)))[1], 3)
+        self.assertTrue(pieces[artwork].all())
+        details = separation_details(sheet, seam, distance)
+        self.assertEqual(details['separation_rim_only_pixels'], int(seam.sum()))
 
     def test_shared_rim_detection_keeps_a_printed_white_stripe(self):
         image = Image.new('RGBA', (620, 360))
@@ -2201,7 +2516,7 @@ class CleanupTests(unittest.TestCase):
                                       artwork[80:220, 160])
 
         with patch('sheet_cleanup.arrange') as layout:
-            with self.assertRaisesRegex(ValueError, 'Sticker boundaries: Expected 3 separate stickers, found 2'):
+            with self.assertRaisesRegex(ValueError, 'Rim stripping: Expected 3 separate stickers, found 2'):
                 execute_pipeline(Image.fromarray(sheet), ['all'], 5, 5, 24, None, lambda _: None, expects=3)
             layout.assert_not_called()
 
@@ -2214,6 +2529,571 @@ class CleanupTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Rim stripping: Expected 3 separate stickers, found 2'):
                 run_planned_cleanup(image, 5, 5, 24, None, lambda _: None, expects=3)
             layout.assert_not_called()
+
+    def test_reported_sheets_split_into_eight_stickers(self):
+        fixtures = CLI.parent / 'regression-inputs'
+        for name in ('meats mono universe has no 8.png', 'meats mono blessed are those 8.png',
+                     'meats dots we are all running 8 3.png'):
+            with self.subTest(sheet=name):
+                source = self.root / name
+                source.write_bytes((fixtures / name).read_bytes())
+                original = source.read_bytes()
+                self.cli('--copy', source)
+                result = measure(source.with_stem(source.stem + '-clean'), 8)
+                self.assertTrue(result['exact_count'], result)
+                self.assertGreaterEqual(result['gap'], 5)
+                self.assertEqual(source.read_bytes(), original)
+
+    def test_strip_clears_attached_old_rim_traces_around_verified_artwork(self):
+        name = 'meats dots we are all running 8 3.png'
+        source = self.root / name
+        source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+        self.cli('--make-transparent', '--copy', source)
+        working = source.with_stem(source.stem + '-clean')
+        with Image.open(working) as transparent:
+            before = np.array(transparent)
+        self.cli('--strip-rims', '--debug', working)
+        with Image.open(working) as stripped:
+            after = np.array(stripped)
+
+        self.assertEqual(ndi.label(after[..., 3] > 0, np.ones((3, 3), dtype=bool))[1], 8)
+        self.assertFalse(after[540:635, 389:397, 3].any())
+        for y, x in ((81, 976), (373, 1075), (700, 803), (853, 1181)):
+            self.assertGreater(before[y, x, 3], 0)
+            self.assertEqual(after[y, x, 3], 0)
+        for region in (np.s_[130:320, 1060:1250], np.s_[500:660, 500:743], np.s_[803:885, 490:1090]):
+            np.testing.assert_array_equal(after[region], before[region])
+        report = json.loads(working.with_stem(working.stem + '-report').with_suffix('.json').read_text())
+        self.assertGreater(report['stages'][0]['details']['attached_rim_trace_pixels_removed'], 0)
+
+    def test_default_spaces_and_rims_bare_sticker_sheets(self):
+        cases = (
+            ('cassie cache was inside 7.png', 7, True, ()),
+            ('cassie instrument or 7.png', 6, True, [[3, 4]]),
+            ('chilco architecture astronaut 8 has-bg.png', 8, False, ()),
+        )
+        fixtures = CLI.parent / 'regression-inputs'
+        for name, expected, dark_outlines, joins in cases:
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes((fixtures / name).read_bytes())
+                run = self.cli('--copy', '--debug', source)
+                self.assertNotIn('NOTE', run.stderr)
+                self.geometry(source.with_stem(source.stem + '-clean'), expected)
+                self.assertGreaterEqual(measure(source.with_stem(source.stem + '-clean'), expected)['gap'], 5)
+                report = json.loads(source.with_stem(source.stem + '-report').with_suffix('.json').read_text())
+                background, stripped, _, finish = (stage['details'] for stage in report['stages'])
+                self.assertFalse(stripped['removed_white_borders'])
+                self.assertTrue(finish['retained_artwork_rgba_preserved'])
+                if dark_outlines:
+                    self.assertIs(stripped['old_rims_present'], False)
+                    self.assertEqual(stripped.get('dark_outline_splits', ()), joins)
+                else:
+                    self.assertNotEqual(background['background'], 'source_alpha')
+                if joins:
+                    self.assertIn('separated touching printed outlines (stickers 3 and 4)', run.stdout)
+
+    def test_default_borders_bare_colored_and_cream_stickers(self):
+        name = 'lsb compliance feature 8 2.png'
+        source = self.root / name
+        original = (CLI.parent / 'regression-inputs' / name).read_bytes()
+        source.write_bytes(original)
+
+        with Image.open(source) as image:
+            transparent, _ = run_stage(image, 'make-transparent')
+        bare, details = run_stage(transparent, 'strip-rims')
+        self.assertIs(details['old_rims_present'], False)
+        self.assertEqual(details['removed_white_borders'], [])
+        before = np.asarray(transparent)
+        labels, _ = ndi.label(before[..., 3] >= 96, np.ones((3, 3), bool))
+        sizes = np.bincount(labels.ravel())
+        artwork = (labels > 0) & (sizes[labels] > 10000)
+        np.testing.assert_array_equal(np.asarray(bare)[artwork], before[artwork])
+        self.assertEqual(ndi.label(np.asarray(bare)[..., 3] > 0, np.ones((3, 3), bool))[1], 8)
+
+        run = self.cli('--copy', '--debug', source)
+        self.assertNotIn('NOTE', run.stderr)
+        output = source.with_stem(source.stem + '-clean')
+        self.geometry(output, 8)
+        self.assertGreaterEqual(measure(output, 8)['gap'], 5)
+        report = json.loads(source.with_name(source.stem + '-report.json').read_text())
+        self.assertIs(report['stages'][1]['details']['old_rims_present'], False)
+        self.assertTrue(report['stages'][-1]['details']['retained_artwork_rgba_preserved'])
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_strip_clears_old_rim_attached_by_matte_before_standalone_layout(self):
+        name = 'cultish stare into latency 5.png'
+        fixture = CLI.parent / 'regression-inputs' / name
+        source = self.root / name
+        source.write_bytes(fixture.read_bytes())
+        with Image.open(source) as image:
+            original = np.array(image)
+
+        self.cli('--make-transparent', '--copy', source)
+        working = source.with_stem(source.stem + '-clean')
+        self.cli('--strip-rims', '--debug', working)
+        with Image.open(working) as image:
+            bare = np.array(image)
+        for region in (np.s_[514:519, 1030:1240], np.s_[509:516, 1370:1500]):
+            self.assertTrue(original[region][..., 3].any())
+            self.assertFalse(bare[region].any())
+        region = np.s_[620:850, 900:1550]
+        np.testing.assert_array_equal(bare[region], original[region])
+        # Measure along both tops of the printed rainbow. Looking only at
+        # fixed transparent patches missed a second arc that still reached
+        # over ten pixels past the ink before a new white rim was added.
+        tops = (np.s_[505:550, 1040:1280], np.s_[505:555, 1360:1520])
+        ink = (bare[..., 3] > 0) & (np.ptp(bare[..., :3], axis=2) >= 65)
+        from_ink = ndi.distance_transform_cdt(~ink, metric='chessboard')
+        for box in tops:
+            self.assertFalse(np.any((bare[box][..., 3] > 0) & (from_ink[box] > 4)))
+        self.assertEqual(ndi.label(bare[..., 3] > 0, np.ones((3, 3), bool))[1], 5)
+
+        report = json.loads(working.with_stem(working.stem + '-report').with_suffix('.json').read_text())
+        cleared = report['stages'][0]['details']['attached_rim_matte_pixels_by_sticker']
+        self.assertEqual(set(cleared), {'5'})
+        self.assertGreater(cleared['5'], 0)
+
+        layout = self.cli('--layout', '--expects', 5, '--debug', working)
+        self.assertNotIn('attached rim matte', layout.stdout)
+        self.cli('--add-rims', '--expects', 5, working)
+        with Image.open(working) as image:
+            finished = np.asarray(image)
+        self.assertEqual(finished.shape, bare.shape)
+        for box in tops:
+            self.assertFalse(np.any((finished[box][..., 3] > 0) & (from_ink[box] > 9)))
+            columns = (ink[box]).any(axis=0)
+            occupied = finished[box][..., 3] > 0
+            first = occupied.argmax(axis=0)
+            last = occupied.shape[0] - occupied[::-1].argmax(axis=0) - 1
+            rows = np.arange(occupied.shape[0])[:, None]
+            gaps = np.any(~occupied & (rows > first) & (rows < last), axis=0) & columns
+            self.assertFalse(gaps.any())
+        self.geometry(working, 5)
+        self.assertGreaterEqual(measure(working, 5)['gap'], 5)
+        self.assertEqual(source.read_bytes(), fixture.read_bytes())
+
+    def test_cleanup_separates_stickers_linked_by_faint_colored_export_matte(self):
+        image = np.zeros((200, 360, 4), dtype=np.uint8)
+        image[30:170, 25:150] = (220, 45, 95, 255)
+        image[30:170, 220:330] = (30, 125, 90, 255)
+        image[99:101, 150:220] = (250, 30, 190, 23)
+        image[40:130, 24] = (220, 45, 95, 65)
+        image[80:115, 265:290] = (30, 125, 90, 24)
+
+        result, details = run_stage(Image.fromarray(image), 'cleanup')
+        after = np.asarray(result)
+        self.assertEqual(ndi.label(after[..., 3] > 0, np.ones((3, 3), bool))[1], 2)
+        self.assertFalse(after[99:101, 152:218].any())
+        np.testing.assert_array_equal(after[30:170, 24:150], image[30:170, 24:150])
+        np.testing.assert_array_equal(after[30:170, 220:330], image[30:170, 220:330])
+        self.assertGreater(details['export_matte_pixels_removed'], 0)
+
+    def test_folk_sheets_keep_eight_stickers_with_matte_or_detached_print(self):
+        for name in ('folk either we do the work 8.png', 'folk every billionaire 8.png'):
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+                self.cli('--copy', '--debug', source)
+                output = source.with_stem(source.stem + '-clean')
+                self.geometry(output, 8)
+                self.assertGreaterEqual(measure(output, 8)['gap'], 5)
+                report = json.loads(source.with_stem(source.stem + '-report').with_suffix('.json').read_text())
+                stripped, layout, finish = (stage['details'] for stage in report['stages'][1:])
+                self.assertEqual(layout['sticker_count'], 8)
+                self.assertTrue(finish['retained_artwork_rgba_preserved'])
+                with Image.open(output) as cleaned:
+                    self.assertLess(cleaned.width, 1800)
+                    after = np.array(cleaned)
+                if name.startswith('folk either'):
+                    self.assertEqual(stripped['bridged_fragments'], 3)
+                    self.assertEqual(stripped['bridged_stickers'], [7])
+                    dots = ((953, 827), (929, 843), (914, 852))
+                    placement = next(item for item in layout['placements']
+                                     if item['source_box'][0] < 953 < item['source_box'][2]
+                                     and item['source_box'][1] < 827 < item['source_box'][3])
+                    x0, y0, _, _ = placement['source_box']
+                    x1, y1 = map(int, placement['artwork_origin'])
+                    with Image.open(source) as original:
+                        for x, y in dots:
+                            np.testing.assert_array_equal(after[y + y1 - y0, x + x1 - x0],
+                                                          original.getpixel((x, y)))
+                else:
+                    self.assertGreater(stripped['retry_join_pixels_removed'], 0)
+
+    def test_folk_printed_slice_and_complex_rims_survive_layout(self):
+        cases = (
+            ('folk optimize equality 7.png', 7),
+            ('folk r>g 7.png', 7),
+            ('folk r>g suggestion 8.png', 8),
+        )
+        for name, count in cases:
+            with self.subTest(name=name):
+                source = self.root / name
+                fixture = CLI.parent / 'regression-inputs' / name
+                source.write_bytes(fixture.read_bytes())
+                self.cli('--copy', '--debug', source)
+                output = source.with_stem(source.stem + '-clean')
+                stats = measure(output, count)
+                self.assertTrue(stats['exact_count'], stats)
+                self.assertTrue(stats['canvas_ok'], stats)
+                self.assertGreaterEqual(stats['gap'], 5, stats)
+                self.assertLess(stats['width'], 1900)
+                report = json.loads(source.with_stem(source.stem + '-report').with_suffix('.json').read_text())
+                stripped, layout, finish = (entry['details'] for entry in report['stages'][1:])
+                self.assertTrue(finish['retained_artwork_rgba_preserved'])
+                if name.startswith('folk optimize'):
+                    x, y = 760, 238
+                    item = next(item for item in layout['placements']
+                                if item['source_box'][0] <= x < item['source_box'][2]
+                                and item['source_box'][1] <= y < item['source_box'][3])
+                    left, top, _, _ = item['source_box']
+                    moved_x, moved_y = map(int, item['artwork_origin'])
+                    with Image.open(source) as original, Image.open(output) as cleaned:
+                        self.assertEqual(cleaned.getpixel((moved_x + x - left, moved_y + y - top)),
+                                         original.getpixel((x, y)))
+                if 'suggestion' in name:
+                    self.assertIn('1', stripped['attached_rim_matte_pixels_by_sticker'])
+
+    def test_folk_writing_and_strategy_finish_with_eight_stickers(self):
+        for name in ('folk writing thinking 8.png', 'folk strategy 8.png'):
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+                self.cli('--copy', '--debug', source)
+                output = source.with_stem(source.stem + '-clean')
+                self.geometry(output, 8, border=4)
+                self.assertGreaterEqual(measure(output, 8)['gap'], 5)
+                report_path = source.with_stem(source.stem + '-report').with_suffix('.json')
+                finish = json.loads(report_path.read_text())['stages'][-1]['details']
+                self.assertTrue(finish['retained_artwork_rgba_preserved'])
+                if name.startswith('folk writing'):
+                    self.assertEqual(finish['bridged_stickers'], [2, 7])
+
+    def test_dixon_sheets_remove_external_scraps_and_finish_rims(self):
+        cases = (
+            ('dixon anti ai 8.png', 2, None),
+            ('dixon anti-ai club 8.png', 2, None),
+            ('dixon coerce upwards 8.png', None, 2),
+            ('dixon nines dont matter 8.png', None, 3),
+            ('dixon nines matter 8.png', None, 3),
+        )
+        for name, scraps, rough_rim in cases:
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+                run = self.cli('--copy', '--debug', source)
+                cleaned = source.with_stem(source.stem + '-clean')
+                self.geometry(cleaned, 8)
+                self.assertGreaterEqual(measure(cleaned, 8)['gap'], 5)
+                report_path = source.with_stem(source.stem + '-report').with_suffix('.json')
+                stages = json.loads(report_path.read_text())['stages']
+                stripped, finish = stages[1]['details'], stages[-1]['details']
+                self.assertTrue(finish['retained_artwork_rgba_preserved'])
+                if scraps is not None:
+                    self.assertEqual(stripped['detached_debris_components_removed'], scraps)
+                    self.assertFalse(stripped.get('bridged_fragments'))
+                    self.assertIn('removed 2 detached debris fragments near sticker 1', run.stdout)
+                if rough_rim is not None:
+                    actions = finish['border_actions']
+                    action = actions[rough_rim - 1]
+                    self.assertIn('rough rim edges or dents', action['reason'])
+
+    def test_default_clears_tinted_rim_traces_before_validating_count(self):
+        name = 'creation in the beginning 8.png'
+        source = self.root / name
+        source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+        run = self.cli('--copy', '--debug', source)
+        self.assertIn('detached debris fragments near stickers 7 and 8', run.stdout)
+        self.geometry(source.with_stem(source.stem + '-clean'), 8)
+        report = json.loads(source.with_name(source.stem + '-report.json').read_text())
+        stripped = report['stages'][1]['details']
+        self.assertEqual(stripped['sticker_count'], 8)
+        self.assertEqual(stripped['detached_debris_near_stickers'], [7, 8])
+        self.assertGreaterEqual(stripped['detached_debris_components_removed'], 5)
+
+    def test_grid_counts_artwork_bodies_instead_of_detached_rim_fragments(self):
+        name = 'meats stripes free will 8 2.png'
+        source = self.root / name
+        original = (CLI.parent / 'regression-inputs' / name).read_bytes()
+        source.write_bytes(original)
+        self.cli('--copy', '--debug', '--grid', '4.4', source)
+        output = source.with_stem(source.stem + '-clean')
+        self.geometry(output, 8, border=4)
+        self.assertGreaterEqual(measure(output, 8)['gap'], 5)
+        report = json.loads(source.with_name(source.stem + '-report.json').read_text())
+        stripped = next(stage['details'] for stage in report['stages'] if stage['stage'] == 'strip-rims')
+        self.assertEqual(stripped['sticker_count'], 8)
+        self.assertEqual(stripped['detached_rim_components_removed'], 6)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_strip_and_cut_mask_clear_dark_detached_debris(self):
+        name = 'meats news free will 8.png'
+        source = self.root / name
+        source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+        self.cli('--make-transparent', '--copy', source)
+        working = source.with_stem(source.stem + '-clean')
+        before = working.read_bytes()
+
+        preview = self.cli('--strip-rims', '--max-trim', 24, '--cut-mask', working)
+        self.assertIn('removed 2 detached debris fragments near sticker 5', preview.stdout)
+        self.assertEqual(working.read_bytes(), before)
+        mask_path = working.with_stem(working.stem + '-cut-mask')
+        with Image.open(mask_path) as mask:
+            marked = np.array(mask)
+        self.assertTrue((marked[793:795, 463:465] == 255).all())
+        self.assertTrue((marked[807:809, 459:460] == 255).all())
+
+        self.cli('--strip-rims', '--copy', working)
+        stripped_path = working.with_stem(working.stem + '-clean')
+        with Image.open(working) as prior, Image.open(stripped_path) as stripped:
+            before_alpha = np.asarray(prior)[..., 3]
+            after_alpha = np.asarray(stripped)[..., 3]
+            np.testing.assert_array_equal(marked > 0, (before_alpha > 0) & (after_alpha == 0))
+            self.assertEqual(ndi.label(after_alpha > 0, np.ones((3, 3)))[1], 8)
+
+        cleanup_input = self.root / 'cleanup-only.png'
+        cleanup_input.write_bytes(before)
+        self.cli('--cleanup', '--copy', cleanup_input)
+        with Image.open(cleanup_input.with_stem('cleanup-only-clean')) as cleaned:
+            _, components = ndi.label(np.asarray(cleaned)[..., 3] > 0, np.ones((3, 3)))
+            self.assertEqual(components, 3)  # The existing touching rims stay in place.
+
+    def test_default_clears_rim_at_translucent_join_and_keeps_kettle_artwork(self):
+        name = 'meats stripes universe staging 8.png'
+        source = self.root / name
+        original = (CLI.parent / 'regression-inputs' / name).read_bytes()
+        source.write_bytes(original)
+        self.cli('--copy', source)
+        result = source.with_stem(source.stem + '-clean')
+        self.geometry(result, 8)
+        self.assertGreaterEqual(measure(result, 8)['gap'], 5)
+        with Image.open(source) as before, Image.open(result) as after:
+            artwork = np.asarray(before)
+            finished = np.asarray(after)
+        self.assertFalse(finished[29:41, 1448:1473, 3].any())
+        self.assertFalse(finished[125:145, 1314:1325, 3].any())
+        np.testing.assert_array_equal(finished[230:260, 1568:1584], artwork[230:260, 1568:1584])
+        np.testing.assert_array_equal(finished[345:390, 1390:1480], artwork[345:390, 1390:1480])
+
+    def test_default_reports_verified_white_bridge_splits_once(self):
+        cases = (('meats oz rlhf alignment 9.png', 8, (570, 250), (800, 250)),
+                 ('meats oz pretraining desitny 9.png', 9, (190, 825), (500, 825)))
+        for name, expected, first, second in cases:
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+                run = self.cli('--copy', '--debug', source)
+                self.assertIn(f'found {expected} stickers, separated one set of touching rims (stickers', run.stdout)
+                self.assertNotIn('split touching stickers through a verified white rim', run.stderr)
+                output = source.with_stem(source.stem + '-clean')
+                self.geometry(output, expected, border=4)
+                self.assertGreaterEqual(measure(output, expected)['gap'], 5)
+                report = json.loads(source.with_name(source.stem + '-report.json').read_text())
+                details = report['stages'][1]['details']
+                self.assertEqual(details['white_bridge_splits'], 1)
+                self.assertEqual(details['separation_artwork_pixels'], 0)
+                if expected == 8:
+                    # A continuous ink stroke across the same white band
+                    # must disable this fallback.
+                    from silhouette import find_silhouettes
+
+                    with Image.open(source) as original:
+                        blocked = np.array(original.convert('RGBA'))
+                    blocked[658:671, 246:252] = (0, 120, 75, 255)
+                    seam = np.zeros(blocked.shape[:2], dtype=bool)
+                    core, _, _ = find_silhouettes(blocked, bridge_mask=seam)
+                    self.assertFalse(seam.any())
+                    labels, _ = ndi.label(core, np.ones((3, 3)))
+                    self.assertGreater(labels[first], 0)
+                    self.assertEqual(labels[first], labels[second])
+
+    def test_default_validates_all_sticker_bodies_after_white_rim_splits(self):
+        cases = (
+            ('meats oz fine tuned 8.png', 8, ('stickers 2 and 5',)),
+            ('meats oz its accrual 7.png', 7, ('stickers 1 and 4',)),
+            ('meats oz mttr retrospective 11.png', 11, ('stickers 2 and 3, stickers 3 and 4, stickers 4 and 8',)),
+        )
+        for name, expected, joins in cases:
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+                run = self.cli('--copy', '--debug', source)
+                self.assertIn(f'found {expected} stickers, separated', run.stdout)
+                for join in joins:
+                    self.assertIn(join, run.stdout)
+                output = source.with_stem(source.stem + '-clean')
+                self.geometry(output, expected, border=4)
+                self.assertGreaterEqual(measure(output, expected)['gap'], 5)
+                report = json.loads(source.with_name(source.stem + '-report.json').read_text())
+                strip = report['stages'][1]['details']
+                self.assertEqual(strip['sticker_count'], expected)
+                self.assertEqual(strip['separation_artwork_pixels'], 0)
+                if name == cases[0][0]:
+                    self.assertGreater(strip['detached_rim_components_removed'], 0)
+                    mismatch = self.cli('--copy', '--expects', 7, source, ok=False)
+                    self.assertNotEqual(mismatch.returncode, 0)
+                    self.assertIn('Expected 7 separate stickers, found 8.', mismatch.stderr)
+                    self.assertIn('Verified rim cuts involved stickers 2 and 5.', mismatch.stderr)
+                if expected == 11:
+                    self.assertGreater(strip['white_join_tab_pixels_removed'], 0)
+                    self.assertGreater(strip['rims_removed_after_separation']['2'], 10_000)
+                    with Image.open(output) as finished:
+                        default = np.array(finished)
+                    self.assertFalse(default[316:325, 1186:1191, 3].any())
+                    output.unlink()
+                    self.cli('--expects', 11, '--copy', source)
+                    with Image.open(output) as finished:
+                        np.testing.assert_array_equal(np.asarray(finished), default)
+
+    def test_default_clears_panel_overhang_and_rough_white_rims(self):
+        cases = (
+            ('meats oz prefill first 7.png', 7, ((560, 1167), (650, 1167)),
+             np.s_[560:700, 1148:1160]),
+            ('meats oz prompting continue 9.png', 8, ((405, 100), (654, 1500), (899, 650)),
+             np.s_[711:790, 1460:1580]),
+        )
+        for name, expected, exterior, artwork in cases:
+            with self.subTest(name=name):
+                source = self.root / name
+                source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+                self.cli('--copy', source)
+                result = source.with_stem(source.stem + '-clean')
+                self.geometry(result, expected)
+                self.assertGreaterEqual(measure(result, expected)['gap'], 5)
+                with Image.open(result) as output, Image.open(source) as original:
+                    pixels = np.asarray(output)
+                    for y, x in exterior:
+                        self.assertEqual(pixels[y, x, 3], 0)
+                    np.testing.assert_array_equal(pixels[artwork], np.asarray(original)[artwork])
+
+    def test_reported_mono_sheets_clear_rim_scraps_and_preserve_print(self):
+        fixtures = CLI.parent / 'regression-inputs'
+        cases = (
+            ('meats mono its accrual 7.png',
+             (np.s_[120:300, 38:42], np.s_[79:83, 120:270]), np.s_[120:320, 110:330]),
+            ('meats mono operational 6.png',
+             (np.s_[625:750, 42:45], np.s_[525:532, 356:399]), np.s_[620:765, 100:300]),
+        )
+        for name, rim_regions, printed_region in cases:
+            with self.subTest(sheet=name):
+                source = self.root / name
+                source.write_bytes((fixtures / name).read_bytes())
+                self.cli('--strip', '--copy', '--expects', 7, source)
+                with Image.open(source) as original, Image.open(source.with_stem(source.stem + '-clean')) as stripped:
+                    pixels = np.asarray(original.convert('RGBA'))
+                    result = np.asarray(stripped.convert('RGBA'))
+                for region in rim_regions:
+                    self.assertTrue(pixels[region][..., 3].any())
+                    self.assertFalse(result[region][..., 3].any())
+                np.testing.assert_array_equal(result[printed_region], pixels[printed_region])
+                self.assertEqual(ndi.label(result[..., 3] > 0, np.ones((3, 3)))[1], 7)
+
+    def test_strip_removes_matte_when_the_visible_sticker_count_already_matches(self):
+        sheet = np.zeros((300, 490, 4), dtype=np.uint8)
+        sheet[12:270, 13:214] = (234, 233, 234, 3)
+        sheet[40:245, 40:195] = (16, 86, 143, 255)
+        sheet[44:245, 282:450] = (200, 24, 108, 255)
+        sheet[65:115, 14:19] = (230, 230, 230, 214)
+        sheet[155:198, 15:23] = (219, 219, 219, 213)
+        stripped, details = run_stage(Image.fromarray(sheet), 'strip-rims', expects=2)
+        self.assertGreater(details['retry_join_pixels_removed'], 0)
+        result = np.asarray(stripped)
+        self.assertFalse(result[12:270, 13:24, 3].any())
+        np.testing.assert_array_equal(result[40:245, 40:195], sheet[40:245, 40:195])
+        _, layout = run_stage(stripped, 'layout', expects=2)
+        self.assertEqual(layout['sticker_count'], 2)
+
+    def test_plan_shows_detected_source_stickers_if_layout_is_blocked(self):
+        source = self.root / 'blocked-plan.png'
+        self.draw_sheet(source)
+        original = source.read_bytes()
+        stdout = io.StringIO()
+        from sheet_cleanup import StageValidationError, cli
+
+        with redirect_stdout(stdout), patch('sheet_cleanup.execute_pipeline',
+                                            side_effect=StageValidationError('Layout needs review')):
+            self.assertEqual(cli(['--plan', str(source)]), 0)
+        self.assertIn('Predicted output unavailable: Layout needs review', stdout.getvalue())
+        self.assertIn('Sticker layout', stdout.getvalue())
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_strip_verification_retries_a_measurable_leftover_rim(self):
+        rgba = np.zeros((142, 234, 4), dtype=np.uint8)
+        rgba[10:132, 10:224] = (239, 239, 239, 253)
+        rgba[19:123, 19:215] = (11, 90, 174, 253)
+        rgba[19:123, 83:142] = (248, 242, 233, 253)
+        artwork = np.zeros_like(rgba)
+        artwork[19:123, 19:215] = rgba[19:123, 19:215]
+        output, details = verify_stripped_artwork(rgba, 24, lambda message: None)
+        self.assertTrue(details['strip_verified'])
+        self.assertGreater(details['residual_rim_pixels_removed'], 0)
+        np.testing.assert_array_equal(output, artwork)
+        np.testing.assert_array_equal(verify_stripped_artwork(output, 24, lambda message: None)[0], artwork)
+
+    def test_planned_cleanup_retries_touching_rims_and_stops_if_retry_fails(self):
+        artwork = np.zeros((140, 245, 4), dtype=np.uint8)
+        artwork[24:110, 12:102] = (11, 90, 174, 255)
+        artwork[24:110, 112:232] = (170, 12, 49, 255)
+        bare = Image.fromarray(artwork)
+        joined = artwork.copy()
+        joined[52, 102:112] = (255, 255, 255, 1)
+        broken_finish = Image.fromarray(joined)
+        original_stage = run_stage
+        for repairable in (True, False):
+            calls = []
+            def stage(image, step, *args, **kwargs):
+                calls.append(step)
+                if step == 'add-rims' and (calls.count(step) == 1 or not repairable):
+                    return broken_finish, {}
+                return original_stage(image, step, *args, **kwargs)
+            with patch('sheet_cleanup.run_stage', side_effect=stage):
+                if repairable:
+                    _, stages = run_planned_cleanup(bare, 5, 5, 0, None, lambda _: None, expects=2)
+                    self.assertTrue(all(row['details']['stage_verified'] for row in stages))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Rim finish: Expected 2 separate stickers, found 1'):
+                        run_planned_cleanup(bare, 5, 5, 0, None, lambda _: None, expects=2)
+            self.assertEqual(calls.count('layout'), 2)
+            self.assertEqual(calls.count('add-rims'), 2)
+
+    def test_rim_verification_detects_a_spike_and_redraws_without_changing_artwork(self):
+        artwork = np.zeros((140, 245), dtype=bool)
+        artwork[30:110, 36:209] = True
+        rgba = np.zeros((*artwork.shape, 4), dtype=np.uint8)
+        rgba[ndi.binary_dilation(artwork, np.ones((3, 3)), iterations=5)] = 255
+        rgba[19:25, 112:114] = 255
+        rgba[artwork] = (11, 90, 174, 255)
+        self.assertEqual(rim_surface_defects(rgba, artwork, 5), 'spikes in the rim')
+        result, details = arrange(rgba, artwork, border=5, gap=5, reuse_borders=True)
+        self.assertIn('spikes in the rim', details['border_actions'][0]['reason'])
+        self.assertTrue(details['retained_artwork_rgba_preserved'])
+        self.assertEqual(ndi.label(result[..., 3] > 0, np.ones((3, 3)))[1], 1)
+
+    def test_add_rims_rounds_a_local_notch_without_changing_the_tag(self):
+        name = 'meats news rlhf alignment 8.png'
+        source = self.root / name
+        source.write_bytes((CLI.parent / 'regression-inputs' / name).read_bytes())
+        self.cli('--make-transparent', '--copy', source)
+        working = source.with_stem(source.stem + '-clean')
+        self.cli('--strip-rims', working)
+        self.cli('--layout', '--border', 5, '--gap', 5, working)
+        with Image.open(working) as image:
+            artwork = np.array(image)
+
+        self.cli('--add-rims', '--border', 5, '--gap', 5, '--border-strategy', 'radiate', '--debug', working)
+        self.geometry(working, 8)
+        with Image.open(working) as image:
+            finished = np.asarray(image)
+        occupied = artwork[..., 3] > 0
+        np.testing.assert_array_equal(finished[occupied], artwork[occupied])
+        limits = ndi.binary_dilation(occupied, np.ones((3, 3), dtype=bool), iterations=5)
+        self.assertFalse(finished[..., 3][~limits].any())
+        report = json.loads(working.with_name(working.stem + '-report.json').read_text())
+        details = report['stages'][-1]['details']
+        tag, = (action for action in details['border_actions']
+                if details['sticker_numbers'][str(action['source_label'])] == 7)
+        self.assertEqual(tag['reason'], 'rounded a rough section of the new rim')
 
     def test_shared_rim_strip_discards_the_tinted_spine_with_its_faint_matte(self):
         sheet = np.zeros((240, 320, 4), dtype=np.uint8)
@@ -2323,6 +3203,99 @@ class CleanupTests(unittest.TestCase):
         rgba[15:22, 20, :3] = (160, 15, 32)
         self.assertTrue(unverified_deep_cut(rgba, seam, distance))
 
+    def test_strip_follows_a_cream_face_under_a_layered_white_rim(self):
+        source = self.root / 'cream-face.png'
+        sheet = Image.new('RGBA', (420, 340))
+        draw = ImageDraw.Draw(sheet)
+        draw.rounded_rectangle((24, 24, 385, 312), 32, fill='white')
+        draw.rounded_rectangle((30, 30, 377, 307), 22, fill=(253, 253, 253, 253))
+        draw.rounded_rectangle((42, 42, 365, 300), 15, fill=(226, 223, 220, 253))
+        paper = (248, 244, 238, 253)
+        draw.rounded_rectangle((43, 43, 364, 299), 14, fill=paper)
+        draw.rounded_rectangle((43, 245, 364, 300), 14, fill=(221, 15, 42, 253))
+        draw.rectangle((43, 245, 364, 274), fill=(221, 15, 42, 253))
+        draw.rectangle((61, 102, 84, 152), fill=(30, 30, 30, 253))
+        draw.rectangle((18, 116, 24, 175), fill='white')
+        sheet.save(source)
+        self.cli('--strip-rims', '--expects', 1, '--copy', source)
+        with Image.open(source.with_name('cream-face-clean.png')) as stripped:
+            output = np.asarray(stripped)
+        original = np.asarray(sheet)
+        x, y, right, bottom = sheet.getchannel('A').getbbox()
+        tile = original[y:bottom, x:right]
+        foreground = tile[..., 3] > 0
+        contour = strip_rim_from_cream_panel(tile, foreground, 24)
+        self.assertIsNot(contour, foreground)
+        self.assertFalse(contour[:41 - y, 78 - x:343 - x].any())
+        self.assertFalse(contour[55 - y:230 - y, :41 - x].any())
+        printed = (np.ptp(original[..., :3], axis=2) >= 60) | ((original[..., :3].max(axis=2) <= 165) &
+                                                              (original[..., 3] > 0))
+        np.testing.assert_array_equal(output[printed], original[printed])
+        np.testing.assert_array_equal(output[55:240, 52:358], original[55:240, 52:358])
+        self.assertFalse(output[24:41, 78:343, 3].any())
+        self.assertFalse(output[55:230, :41, 3].any())
+        self.assertEqual(ndi.label(output[..., 3] > 0, np.ones((3, 3)))[1], 1)
+
+    def test_debug_success_lines_show_the_keyline_method_by_sticker(self):
+        image = Image.new('RGBA', (476, 272))
+        draw = ImageDraw.Draw(image)
+        for left in (40, 250):
+            draw.rounded_rectangle((left, 50, left + 175, 220), radius=15, fill='white')
+            draw.rounded_rectangle((left + 8, 58, left + 167, 212), radius=7, fill='#191919')
+            draw.rounded_rectangle((left + 12, 62, left + 163, 208), radius=3, fill='#f5ebe0')
+        source = self.root / 'keyline-methods.png'
+        image.save(source)
+        result = self.cli('--strip-rims', '--debug', '--expects', 2, '--copy', source)
+        self.assertIn('OK keyline-methods.png — 1 printed keyline; 2 printed keyline', result.stdout)
+        with Image.open(source.with_name('keyline-methods-clean.png')) as stripped:
+            output = np.asarray(stripped)
+        self.assertEqual(tuple(output[58, 100]), (25, 25, 25, 255))
+        self.assertEqual(output[57, 100, 3], 0)
+
+    def test_verified_white_join_can_abut_printed_artwork(self):
+        rgba = np.full((70, 80, 4), 255, dtype=np.uint8)
+        rgba[15:55, 20:40, :3] = (22, 22, 22)
+        seam = np.zeros(rgba.shape[:2], dtype=bool)
+        seam[20:50, 40] = True
+        distance = np.full(seam.shape, 8)
+        self.assertEqual(separation_details(rgba, seam, distance)['separation_rim_only_pixels'], 0)
+        detected = separation_details(rgba, seam, distance, pale_join=True)
+        self.assertEqual(detected['separation_rim_only_pixels'], int(seam.sum()))
+        rgba[30, 40, :3] = (22, 22, 22)
+        detected = separation_details(rgba, seam, distance, pale_join=True)
+        self.assertEqual(detected['separation_artwork_pixels'], 1)
+        self.assertEqual(detected['separation_rim_only_pixels'], 0)
+
+    def test_strip_rims_clears_translucent_pixels_bypassing_a_verified_cut(self):
+        sheet = np.zeros((350, 470, 4), dtype=np.uint8)
+        sheet[32:170, 24:250] = (29, 93, 153, 255)
+        sheet[180:320, 210:447] = (217, 132, 32, 255)
+        sheet[166:170, 227:237] = (250, 249, 244, 255)
+        sheet[180:185, 220:232] = (250, 249, 244, 255)
+        sheet[170:176, 229, :3] = (248, 229, 235)
+        sheet[170:176, 229, 3] = (176, 166, 159, 146, 134, 150)
+        sheet[176:180, 228, :3] = (251, 243, 247)
+        sheet[176:180, 228, 3] = (248, 230, 206, 179)
+        sheet[176:180, 229, :3] = (244, 222, 233)
+        sheet[176:180, 229, 3] = (95, 69, 48, 30)
+        sheet[174:176, 230, 3] = (2, 1)
+        sheet[170:180, 244] = (230, 230, 230, 80)
+        neighbors = np.ones((3, 3), dtype=bool)
+        self.assertEqual(ndi.label(sheet[..., 3] > 0, neighbors)[1], 1)
+
+        source = self.root / 'diagonal-fringe.png'
+        Image.fromarray(sheet).save(source)
+        self.cli('--strip-rims', '--expects', 2, '--copy', '--debug', source)
+        with Image.open(source.with_name('diagonal-fringe-clean.png')) as stripped:
+            output = np.asarray(stripped)
+        self.assertEqual(ndi.label(output[..., 3] > 0, neighbors)[1], 2)
+        self.assertFalse(output[174:176, 230, 3].all())
+        self.assertFalse(output[170:180, 244, 3].all())
+        np.testing.assert_array_equal(output[40:160, 40:230], sheet[40:160, 40:230])
+        details = json.loads(source.with_name('diagonal-fringe-report.json').read_text())['stages'][-1]['details']
+        self.assertEqual(details['separation_seam_pixels'], 1)
+        self.assertGreaterEqual(details['separation_fringe_pixels'], 2)
+
     def test_expected_count_blocks_writes_and_checks_already_cleaned_output(self):
         source = self.root / 'count-check.png'
         self.draw_sheet(source)
@@ -2342,6 +3315,45 @@ class CleanupTests(unittest.TestCase):
         result = self.cli('--expects', 4, cleaned, ok=False)
         self.assertIn('Expected 4 separate stickers, found 3', result.stderr)
         self.assertIn('unchanged', self.cli('--expects', 3, cleaned).stdout)
+
+    def test_split_artwork_cut_can_target_a_pair_or_the_whole_sheet(self):
+        source = self.root / 'joined.png'
+        image = Image.new('RGBA', (460, 310))
+        draw = ImageDraw.Draw(image)
+        for y in (20, 154):
+            for x in (20, 250):
+                draw.rectangle((x, y, x + 189, y + 133), fill='#206772')
+        image.save(source)
+        original = source.read_bytes()
+        flags = ('--split', '--grid', '2x2')
+        pair = (*flags, '--between', '1,3')
+        denied = self.cli(*pair, '--copy', source, ok=False)
+        self.assertIn('artwork pixels near stickers 1 and 3', denied.stderr)
+        self.assertEqual(source.read_bytes(), original)
+
+        approved = (*pair, '--force')
+        plan = self.cli(*approved, '--plan', source).stdout
+        self.assertIn('--between 1,3 --force', plan)
+        self.cli(*pair, '--allow-artwork-cut', '--cut-mask', source)
+        run = self.cli(*approved, '--copy', source)
+        self.assertIn('artwork pixels near stickers 1 and 3', run.stderr)
+        with Image.open(source.with_stem('joined-clean')) as edited:
+            result = np.array(edited)
+        before = np.asarray(image)
+        np.testing.assert_array_equal(result[:, 230:], before[:, 230:])
+        removed = (before[..., 3] > 0) & (result[..., 3] == 0)
+        self.assertTrue(removed[150:158, 40:200].any())
+        with Image.open(source.with_stem('joined-cut-mask')) as preview:
+            np.testing.assert_array_equal(np.array(preview) > 0, removed)
+        self.assertEqual(source.read_bytes(), original)
+
+        denied_whole = self.cli(*flags, source, ok=False)
+        self.assertIn('--force', denied_whole.stderr)
+        run = self.cli(*flags, '--force', '--expects', 4, source)
+        self.assertIn('artwork pixels near stickers 1, 2, 3 and 4', run.stderr)
+        stats = measure(source, 4)
+        self.assertTrue(stats['exact_count'], stats)
+        self.assertGreaterEqual(stats['gap'], 5)
 
     def test_grid_accepts_rows_first_and_different_counts_per_row(self):
         for layout, rows in (('3x2', (2, 2, 2)), ('3.4.3', (3, 4, 3))):
@@ -2411,7 +3423,7 @@ class CleanupTests(unittest.TestCase):
         single = source.with_name('one-rim-join.png')
         image.save(single)
         result = self.cli('--copy', '--expects', 8, single)
-        self.assertIn('found 8 stickers, separated one set of touching rims', result.stdout)
+        self.assertIn('found 8 stickers, separated one set of touching rims (stickers 1 and 2)', result.stdout)
         self.assertNotIn('Check the sticker count and artwork', result.stderr)
 
         draw.rectangle((640, 110, 643, 141), fill=(255, 255, 255, 160))
@@ -2419,7 +3431,7 @@ class CleanupTests(unittest.TestCase):
 
         result = self.cli('--copy', '--debug', source)
         info = 'found 8 stickers, separated 2 sets of touching rims'
-        self.assertIn(info, result.stdout)
+        self.assertIn(info + ' (stickers 1 and 2, stickers 3 and 4)', result.stdout)
         self.assertNotIn('Check the sticker count and artwork', result.stderr)
         output = source.with_name('multiple-pale-joins-clean.png')
         self.geometry(output, 8, border=4)
@@ -2460,11 +3472,10 @@ class CleanupTests(unittest.TestCase):
         for x in (220, 640):
             draw.rectangle((x, 110, x + 3, 141), fill='#5a5a5a')
         image.save(blocked)
-        result = self.cli('--copy', '--debug', blocked)
-        self.assertIn('Some stickers may still be joined (8 apparent designs in 6 connected shapes)', result.stderr)
-        report = json.loads(blocked.with_name('multiple-uncertain-joins-report.json').read_text())
-        details = report['stages'][-1]['details']
-        self.assertEqual(details['separation_seam_pixels'], 0)
+        result = self.cli('--copy', '--debug', blocked, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('8 apparent designs in 6 connected shapes', result.stderr)
+        self.assertFalse(blocked.with_name('multiple-uncertain-joins-clean.png').exists())
 
     def test_cream_sticker_join_moves_only_one_sticker(self):
         image = Image.new('RGBA', (896, 512))
@@ -2538,7 +3549,8 @@ class CleanupTests(unittest.TestCase):
         draw.line((80, 156, 136, 156), fill=scrap)
         source.save(original)
         result = self.cli('--copy', original)
-        self.assertEqual(result.stdout, 'OK detached.png\n')
+        self.assertIn('removed 1 detached debris fragment near sticker 1', result.stdout)
+        self.assertTrue(result.stdout.endswith('OK detached.png\n'))
         self.assertEqual(result.stderr, '')
         output = self.root / 'detached-clean.png'
         self.geometry(output, 3)

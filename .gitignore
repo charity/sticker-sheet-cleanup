@@ -1,7 +1,45 @@
 .venv/
 __pycache__/
 *.pyc
-regression-inputs/
+regression-inputs/*
+!regression-inputs/meats dots we are all running 8 3.png
+!regression-inputs/meats mono blessed are those 8.png
+!regression-inputs/meats mono its accrual 7.png
+!regression-inputs/meats mono operational 6.png
+!regression-inputs/meats mono universe has no 8.png
+!regression-inputs/meats stripes free will 8 2.png
+!regression-inputs/meats stripes universe staging 8.png
+!regression-inputs/meats oz prefill first 7.png
+!regression-inputs/meats oz prompting continue 9.png
+!regression-inputs/meats oz rlhf alignment 9.png
+!regression-inputs/meats oz pretraining desitny 9.png
+!regression-inputs/meats oz fine tuned 8.png
+!regression-inputs/meats oz its accrual 7.png
+!regression-inputs/meats oz mttr retrospective 11.png
+!regression-inputs/meats news rlhf alignment 8.png
+!regression-inputs/meats news free will 8.png
+!regression-inputs/cassie cache was inside 7.png
+!regression-inputs/cassie instrument or 7.png
+!regression-inputs/chilco architecture astronaut 8 has-bg.png
+!regression-inputs/creation in the beginning 8.png
+!regression-inputs/cultish stare into latency 5.png
+!regression-inputs/lsb compliance feature 8 2.png
+!regression-inputs/dixon anti ai 8.png
+!regression-inputs/dixon anti-ai club 8.png
+!regression-inputs/dixon coerce upwards 8.png
+!regression-inputs/dixon nines dont matter 8.png
+!regression-inputs/dixon nines matter 8.png
+!regression-inputs/folk either we do the work 8.png
+!regression-inputs/folk every billionaire 8.png
+!regression-inputs/folk optimize equality 7.png
+!regression-inputs/folk r>g 7.png
+!regression-inputs/folk r>g suggestion 8.png
+!regression-inputs/folk strategy 8.png
+!regression-inputs/folk writing thinking 8.png
+!regression-inputs/meats agreeable 7 3.png
+!regression-inputs/meats agreeable 7 2-orig.png
+!regression-inputs/meats agreeable 7 5-orig.png
+!regression-inputs/meats blessed are 8 4-orig.png
 regression-runs/
 dist/
 .DS_Store
