@@ -457,7 +457,7 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             redraw_source_contours=False, replace_tinted_rims=(), source_rim_reasons=None,
             contour_scale=1.6, nudge_rim_joins=False, artwork_only=False, keep_layout=False,
             allow_close_rims=False, preserve_composition=False, cap_rim=False, smooth_rim=True,
-            source_sticker_numbers=None, grid=None, track_stickers=False):
+            source_sticker_numbers=None, grid=None, track_stickers=False, minimum_rim=0):
     """Move whole sticker tiles without resampling; enlarge to exact integer 7:4."""
     from border_polish import (finish_straight_keylines, has_finished_rim, inspect_border, new_rim_pinholes,
                               redraw_existing_contour, rim_surface_defects, round_radiated_rim_notches, smooth_edge)
@@ -682,6 +682,14 @@ def arrange(rgba, core, border=4, gap=5, logo=None, logo_size=None,
             # Rim finishers can add pixels outside their intermediate ring
             # mask. The verified artwork remains the final authority.
             tile[~(envelope | rim_extent)] = 0
+            if minimum_rim:
+                # Restore the local collar where smoothing puts verified ink
+                # in the outer white shell, without changing the source RGBA.
+                outer = ndi.binary_fill_holes(tile[..., 3] > 0)
+                exposed = padded & ~ndi.binary_erosion(outer, STRUCTURE, iterations=minimum_rim)
+                if exposed.any():
+                    collar = ndi.binary_dilation(exposed, STRUCTURE, iterations=minimum_rim)
+                    tile[collar & rim_extent] = 255
             ring = (tile[..., 3] > 0) & ~envelope
         visible_y, visible_x = np.nonzero(tile[..., 3])
         y0, y1 = visible_y.min(), visible_y.max() + 1
@@ -2470,7 +2478,8 @@ def run_stage(image, step, border=5, gap=5, max_trim=24, grid=None, verbose=None
         rendered, details = arrange(rgba, selected, border=border, gap=gap, contour_scale=NEW_RIM_SMOOTHING,
                                     keep_layout=True, allow_close_rims=True, cap_rim=border_strategy == 'radiate',
                                     smooth_rim=step == 'add-rims', source_sticker_numbers=source_numbers,
-                                    pieces=pieces, grid=grid)
+                                    pieces=pieces, grid=grid,
+                                    minimum_rim=max(0, border - 1) if artwork_masks is not None else 0)
         if rim_sticker is not None:
             rimmed = rendered[..., 3] > 0
             close = other & ndi.maximum_filter(rimmed, size=2 * gap + 1, mode='constant')
